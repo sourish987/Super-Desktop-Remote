@@ -3,96 +3,221 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Super-Desktop-Remote v1.3.0</title>
+  <title>Super-Desktop-Remote v1.4.0</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- FIRST-RUN GUIDED SETUP WIZARD (PRIMARY: TAILSCALE FUNNEL) -->
+  <!-- MANDATORY THREE-MODE ONBOARDING WIZARD (NO PRESELECTION, NO SKIP, STRICT READY VALIDATION) -->
   <div id="setup-wizard" class="wizard-overlay hidden">
     <div class="wizard-card">
       <div class="wizard-header">
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:40px;height:40px;border-radius:10px;flex-shrink:0;" />
         <div>
-          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.3.0</span></h2>
-          <p class="subtitle">Primary permanent HTTPS bridge via Tailscale Funnel (Cloudflare Quick Tunnel available anytime in Dashboard)</p>
+          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.4.0</span></h2>
+          <p id="wiz-header-sub" class="subtitle">Choose one remote tunnel mode to configure and validate your MCP endpoint.</p>
         </div>
       </div>
 
-      <div class="wizard-steps">
-        <div class="wstep active" data-wstep="1">1. Engine</div>
-        <div class="wstep" data-wstep="2">2. Install Bridge</div>
-        <div class="wstep" data-wstep="3">3. Connect &amp; Activate</div>
-        <div class="wstep" data-wstep="4">4. Copy Permanent URL</div>
-      </div>
+      <!-- SCREEN 1: MANDATORY THREE-MODE SELECTION (EXACTLY 3 OPTIONS, NONE PRESELECTED, NO SKIP) -->
+      <div id="wiz-screen-select" class="wizard-body">
+        <h4>Select Your Remote HTTPS Tunnel Mode</h4>
+        <p class="subtitle" style="margin-top:4px;">Select one option below to enable <b>Continue</b>. You can independently manage or switch between all three modes later in the Dashboard.</p>
 
-      <div class="wizard-body">
-        <div class="wpane active" data-wpane="1">
-          <div class="wizard-check-box ok">
-            <div class="check-circle">✓</div>
-            <div>
-              <h4>Core MCP Engine — Bundled &amp; Ready</h4>
-              <p class="subtitle">Node.js runtime, hardened Streamable HTTP MCP Server (Bearer auth with <code>timingSafeEqual</code>), Clipboard, System Telemetry, and Native Windows Screen Capture are already packaged inside this app.</p>
+        <div class="mode-select-grid" role="radiogroup" aria-label="Remote Tunnel Mode">
+          <button type="button" id="wiz-opt-tailscale" class="provider-card" data-wiz-mode="tailscale" aria-checked="false">
+            <div class="provider-top">
+              <span class="provider-title">Option A — Tailscale Funnel</span>
+              <span class="pill online">Permanent HTTPS</span>
             </div>
-          </div>
-          <p class="wizard-hint">Click <b>Next</b> to set up your free, permanent Tailscale HTTPS endpoint. Prefer an account-less temporary tunnel? Click <b>Skip for now</b> and select <b>Cloudflare Quick Tunnel</b> on the Dashboard.</p>
+            <p class="provider-desc">Permanent <code>https://&lt;pc&gt;.&lt;tailnet&gt;.ts.net/mcp</code> endpoint. Detects/installs Tailscale, signs in, verifies Tailnet connection, activates Funnel, and validates MCP.</p>
+            <div class="provider-meta">
+              <span>Account: <b>Free Tailscale</b></span>
+              <span>URL: <b>Permanent</b></span>
+            </div>
+          </button>
+
+          <button type="button" id="wiz-opt-cloudflare_named" class="provider-card" data-wiz-mode="cloudflare_named" aria-checked="false">
+            <div class="provider-top">
+              <span class="provider-title">Option B — Cloudflare Named Tunnel</span>
+              <span class="pill online">Permanent HTTPS</span>
+            </div>
+            <p class="provider-desc">Permanent <code>https://&lt;your-host&gt;/mcp</code> endpoint on your own Cloudflare domain. Installs <code>cloudflared</code>, authenticates Cloudflare, routes DNS, activates, and validates MCP.</p>
+            <div class="provider-meta">
+              <span>Account: <b>Cloudflare + Domain</b></span>
+              <span>URL: <b>Permanent</b></span>
+            </div>
+          </button>
+
+          <button type="button" id="wiz-opt-cloudflare_quick" class="provider-card" data-wiz-mode="cloudflare_quick" aria-checked="false">
+            <div class="provider-top">
+              <span class="provider-title">Option C — Cloudflare Quick Tunnel</span>
+              <span class="pill missing">Temporary HTTPS</span>
+            </div>
+            <p class="provider-desc">Temporary <code>*.trycloudflare.com/mcp</code> URL with <b>no account login required</b>. Downloads <code>cloudflared</code>, starts Quick Tunnel, captures URL, and validates MCP (JSON-only).</p>
+            <div class="provider-meta">
+              <span>Account: <b>None Required</b></span>
+              <span>URL: <b>Temporary</b></span>
+            </div>
+          </button>
         </div>
 
-        <div class="wpane" data-wpane="2">
-          <h4>Step 2: Install Tailscale (Primary Permanent HTTPS Bridge)</h4>
-          <p class="subtitle" style="margin:6px 0 14px;">Tailscale gives this PC a permanent <code>https://&lt;pc-name&gt;.&lt;tailnet&gt;.ts.net/mcp</code> address with zero domain purchase and zero monthly quota.</p>
-          <div id="wiz-ts-install-box" class="wizard-check-box">
-            <div id="wiz-ts-install-icon" class="check-circle">…</div>
-            <div>
-              <h4 id="wiz-ts-install-title">Checking Tailscale installation...</h4>
-              <p id="wiz-ts-install-desc" class="subtitle">Please wait a moment.</p>
-            </div>
-          </div>
-          <div class="wizard-inline-actions">
-            <button id="wiz-btn-install-ts" class="btn primary">Install Tailscale Now</button>
-            <button id="wiz-btn-recheck-2" class="btn secondary">Check Again</button>
-          </div>
-        </div>
-
-        <div class="wpane" data-wpane="3">
-          <h4>Step 3: Sign In &amp; Activate Permanent Endpoint</h4>
-          <p class="subtitle" style="margin:6px 0 14px;">Sign in once with any free Google, GitHub, or Microsoft account. If the browser asks you to enable <b>Funnel</b>, click Enable — one time only.</p>
-          <div id="wiz-ts-auth-box" class="wizard-check-box">
-            <div id="wiz-ts-auth-icon" class="check-circle">…</div>
-            <div>
-              <h4 id="wiz-ts-auth-title">Waiting for Tailscale sign-in</h4>
-              <p id="wiz-ts-auth-desc" class="subtitle">Click "Sign In (Free Account)" below to open the browser.</p>
-            </div>
-          </div>
-          <div class="wizard-inline-actions">
-            <button id="wiz-btn-login-ts" class="btn secondary">1. Sign In (Free Account)</button>
-            <button id="wiz-btn-activate-funnel" class="btn primary">2. Activate Permanent HTTPS Link</button>
-          </div>
-          <div id="wiz-step3-msg" class="wizard-msg"></div>
-        </div>
-
-        <div class="wpane" data-wpane="4">
-          <h4>You're All Set! Copy Once &amp; Use Forever</h4>
-          <p class="subtitle" style="margin:6px 0 14px;">Paste this permanent URL and Bearer Token once into your compatible custom MCP connector. It stays the same across restarts.</p>
-
-          <label class="field-label">Permanent HTTPS MCP URL</label>
-          <div class="copy-row">
-            <input id="wiz-out-url" type="text" readonly />
-            <button class="btn primary sm" data-copy-from="wiz-out-url">Copy URL</button>
-          </div>
-
-          <label class="field-label" style="margin-top:12px;">Bearer Auth Token</label>
-          <div class="copy-row">
-            <input id="wiz-out-token" type="text" readonly />
-            <button class="btn secondary sm" data-copy-from="wiz-out-token">Copy Token</button>
-          </div>
+        <div class="wizard-footer" style="margin:18px -24px -22px;">
+          <button id="wiz-btn-cancel-select" class="btn secondary">Cancel Setup</button>
+          <button id="wiz-btn-continue" class="btn primary" disabled>Continue</button>
         </div>
       </div>
 
-      <div class="wizard-footer">
-        <button id="wiz-btn-back" class="btn secondary">Back</button>
-        <div class="row-gap">
-          <button id="wiz-btn-skip" class="btn secondary sm">Skip for now</button>
-          <button id="wiz-btn-next" class="btn primary">Next</button>
+      <!-- SCREEN 2: INDEPENDENT MODE CONFIGURATION & VALIDATION -->
+      <div id="wiz-screen-flow" class="hidden">
+        <div class="wizard-body">
+          <!-- Shared Live State Machine Banner (GREEN ONLY WHEN STATE === READY) -->
+          <div id="wiz-state-box" class="wizard-check-box warn">
+            <div id="wiz-state-icon" class="check-circle">!</div>
+            <div style="flex:1;">
+              <div class="card-head" style="margin-bottom:4px;">
+                <h4 id="wiz-state-title">Checking tunnel state...</h4>
+                <span id="wiz-state-pill" class="pill missing">CHECKING</span>
+              </div>
+              <p id="wiz-state-desc" class="subtitle">Tunnel must complete installation, connection/activation, and MCP validation before reporting READY.</p>
+            </div>
+          </div>
+
+          <!-- PATH A: TAILSCALE FUNNEL -->
+          <div id="wiz-flow-tailscale" class="hidden" style="margin-top:14px;">
+            <div class="cf-steps">
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>1. Install Tailscale Binary</h4>
+                  <div class="row-gap">
+                    <span id="wiz-ts-bin-pill" class="pill missing">NOT INSTALLED</span>
+                    <button id="wiz-btn-install-ts" class="btn primary sm">Install Tailscale</button>
+                  </div>
+                </div>
+                <div id="wiz-ts-bin-desc" class="subtitle">Installing the binary alone does not authenticate or connect your PC.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>2. Authenticate &amp; Connect Windows Device to Tailnet</h4>
+                  <div class="row-gap">
+                    <span id="wiz-ts-conn-pill" class="pill missing">AUTH REQUIRED</span>
+                    <button id="wiz-btn-login-ts" class="btn secondary sm">Sign In &amp; Connect</button>
+                  </div>
+                </div>
+                <div id="wiz-ts-conn-desc" class="subtitle">Sign in to your Tailscale account and verify this PC is connected to your Tailnet.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>3. Activate Funnel &amp; Validate MCP Endpoint</h4>
+                  <div class="row-gap">
+                    <button id="wiz-btn-activate-ts" class="btn primary sm">Activate &amp; Validate Funnel</button>
+                    <button id="wiz-btn-recheck-ts" class="btn secondary sm">Recheck Status</button>
+                  </div>
+                </div>
+                <div class="copy-row" style="margin-top:6px;">
+                  <input id="wiz-ts-url" type="text" readonly placeholder="Validated permanent https://<pc>.<tailnet>.ts.net/mcp will appear here..." />
+                  <button class="btn secondary sm" data-copy-from="wiz-ts-url">Copy URL</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PATH B: CLOUDFLARE NAMED TUNNEL -->
+          <div id="wiz-flow-cloudflare_named" class="hidden" style="margin-top:14px;">
+            <div class="cf-steps">
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>1. Install cloudflared Binary (SHA-256 Verified)</h4>
+                  <div class="row-gap">
+                    <span id="wiz-cfn-bin-pill" class="pill missing">NOT INSTALLED</span>
+                    <button id="wiz-btn-install-cfn" class="btn primary sm">Install cloudflared</button>
+                  </div>
+                </div>
+                <div id="wiz-cfn-bin-desc" class="subtitle">Binary installation does not authenticate your Cloudflare account.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>2. Authenticate Cloudflare Account</h4>
+                  <div class="row-gap">
+                    <span id="wiz-cfn-auth-pill" class="pill missing">AUTH REQUIRED</span>
+                    <button id="wiz-btn-login-cfn" class="btn secondary sm">Cloudflare Login</button>
+                  </div>
+                </div>
+                <div id="wiz-cfn-auth-desc" class="subtitle">Runs <code>cloudflared tunnel login</code> to authorize your Cloudflare zone.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>3. Configure Named Tunnel &amp; Hostname (DNS Route)</h4>
+                  <button id="wiz-btn-config-cfn" class="btn secondary sm">Configure &amp; Route DNS</button>
+                </div>
+                <div class="named-form-grid">
+                  <input id="wiz-cfn-name" type="text" placeholder="Tunnel name (e.g. super-desktop-remote)" />
+                  <input id="wiz-cfn-host" type="text" placeholder="Hostname (e.g. mcp.yourdomain.com)" />
+                </div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>4. Activate Named Tunnel &amp; Validate MCP Endpoint</h4>
+                  <div class="row-gap">
+                    <button id="wiz-btn-activate-cfn" class="btn primary sm">Activate &amp; Validate</button>
+                    <button id="wiz-btn-recheck-cfn" class="btn secondary sm">Recheck Status</button>
+                  </div>
+                </div>
+                <div class="copy-row" style="margin-top:6px;">
+                  <input id="wiz-cfn-url" type="text" readonly placeholder="Validated permanent https://<hostname>/mcp will appear here..." />
+                  <button class="btn secondary sm" data-copy-from="wiz-cfn-url">Copy URL</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PATH C: CLOUDFLARE QUICK TUNNEL (ZERO LOGIN) -->
+          <div id="wiz-flow-cloudflare_quick" class="hidden" style="margin-top:14px;">
+            <div class="cf-steps">
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>1. Download cloudflared (No Cloudflare Login Required)</h4>
+                  <div class="row-gap">
+                    <span id="wiz-cfq-bin-pill" class="pill missing">NOT INSTALLED</span>
+                    <button id="wiz-btn-install-cfq" class="btn primary sm">Download cloudflared</button>
+                  </div>
+                </div>
+                <div id="wiz-cfq-bin-desc" class="subtitle">Official SHA-256 verified binary. No Cloudflare account authentication is needed for Quick Tunnel.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>2. Start Quick Tunnel &amp; Validate Temporary MCP URL</h4>
+                  <div class="row-gap">
+                    <button id="wiz-btn-start-cfq" class="btn primary sm">Start &amp; Validate Quick Tunnel</button>
+                    <button id="wiz-btn-recheck-cfq" class="btn secondary sm">Re-validate</button>
+                  </div>
+                </div>
+                <div id="wiz-cfq-session" class="subtitle" style="margin-bottom:6px;">Temporary URL expires when tunnel stops or app restarts.</div>
+                <div class="copy-row">
+                  <input id="wiz-cfq-url" type="text" readonly placeholder="Validated temporary https://<slug>.trycloudflare.com/mcp will appear here..." />
+                  <button class="btn secondary sm" data-copy-from="wiz-cfq-url">Copy URL</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Validation & Failure Details -->
+          <div class="validation-row" style="margin-top:12px;">
+            <span class="val-chip" id="wiz-val-health">/health: —</span>
+            <span class="val-chip" id="wiz-val-init">initialize: —</span>
+            <span class="val-chip" id="wiz-val-tools">tools/list: —</span>
+          </div>
+          <div id="wiz-flow-error" class="wizard-msg"></div>
+        </div>
+
+        <div class="wizard-footer">
+          <div class="row-gap">
+            <button id="wiz-btn-back-select" class="btn secondary">Change Mode</button>
+            <button id="wiz-btn-cancel-flow" class="btn danger sm">Cancel Setup</button>
+          </div>
+          <div class="row-gap">
+            <button id="wiz-btn-retry" class="btn secondary hidden">Retry</button>
+            <button id="wiz-btn-finish" class="btn primary" disabled>Finish &amp; Open Dashboard</button>
+          </div>
         </div>
       </div>
     </div>
@@ -104,7 +229,7 @@
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:38px;height:38px;border-radius:10px;flex-shrink:0;" />
         <div>
           <div class="brand-title">Super-Desktop-Remote</div>
-          <div class="brand-sub">Persistent MCP · v1.3.0</div>
+          <div class="brand-sub">Persistent MCP · v1.4.0</div>
         </div>
       </div>
 
@@ -133,7 +258,7 @@
       <header class="topbar">
         <div>
           <h1 id="page-title">Dashboard &amp; Connect</h1>
-          <p class="subtitle">Zero-quota self-hosted MCP server · Tailscale Funnel (Primary) &amp; Cloudflare Quick Tunnel (Temporary)</p>
+          <p class="subtitle">Zero-quota self-hosted MCP server · Tailscale Funnel, Cloudflare Named Tunnel &amp; Cloudflare Quick Tunnel</p>
         </div>
         <div class="topbar-actions">
           <button id="btn-open-wizard" class="btn secondary">Setup Wizard</button>
@@ -180,57 +305,112 @@
           </div>
         </div>
 
-        <!-- DUAL PROVIDER SELECTION CARDS -->
+        <!-- THREE-MODE PROVIDER SELECTION CARDS -->
         <div class="card">
           <div class="card-head">
-            <h3>Remote Connection Provider</h3>
+            <h3>Remote Connection Provider (3 Independent Modes)</h3>
             <span id="active-provider-pill" class="pill offline">No Active Tunnel</span>
           </div>
           <div class="provider-grid">
             <button type="button" id="card-provider-tailscale" class="provider-card active" data-provider="tailscale">
               <div class="provider-top">
                 <span class="provider-title">Option A — Tailscale Funnel</span>
-                <span class="pill online">PRIMARY</span>
+                <span id="card-pill-tailscale" class="pill offline">STOPPED</span>
               </div>
-              <p class="provider-desc">Persistent HTTPS URL across restarts. Requires a free Tailscale account once. Recommended for daily use.</p>
+              <p class="provider-desc">Permanent HTTPS URL across restarts via your free Tailnet account.</p>
               <div class="provider-meta">
-                <span>Type: <b>Persistent</b></span>
-                <span>URL: <b>Permanent</b></span>
+                <span>Type: <b>Permanent</b></span>
+                <span>Login: <b>Tailscale</b></span>
               </div>
             </button>
 
-            <button type="button" id="card-provider-cloudflare" class="provider-card" data-provider="cloudflare">
+            <button type="button" id="card-provider-cloudflare_named" class="provider-card" data-provider="cloudflare_named">
               <div class="provider-top">
-                <span class="provider-title">Option B — Cloudflare Quick Tunnel</span>
-                <span class="pill missing">TEMPORARY</span>
+                <span class="provider-title">Option B — Cloudflare Named</span>
+                <span id="card-pill-cloudflare_named" class="pill offline">STOPPED</span>
               </div>
-              <p class="provider-desc">No account needed via <code>cloudflared.exe</code>. Experimental JSON-only mode — URL changes on every restart and SSE streams are unsupported.</p>
+              <p class="provider-desc">Permanent HTTPS on your own Cloudflare domain via <code>cloudflared</code>.</p>
+              <div class="provider-meta">
+                <span>Type: <b>Permanent</b></span>
+                <span>Login: <b>Cloudflare</b></span>
+              </div>
+            </button>
+
+            <button type="button" id="card-provider-cloudflare_quick" class="provider-card" data-provider="cloudflare_quick">
+              <div class="provider-top">
+                <span class="provider-title">Option C — Cloudflare Quick</span>
+                <span id="card-pill-cloudflare_quick" class="pill offline">STOPPED</span>
+              </div>
+              <p class="provider-desc">Temporary <code>*.trycloudflare.com</code> URL with no account required (JSON-only).</p>
               <div class="provider-meta">
                 <span>Type: <b>Temporary</b></span>
-                <span>SSE: <b>Not Supported</b></span>
+                <span>Login: <b>None</b></span>
               </div>
             </button>
           </div>
 
-          <!-- OPTION A PANEL: TAILSCALE -->
+          <!-- OPTION A PANEL: TAILSCALE FUNNEL -->
           <div id="panel-tailscale" class="provider-panel">
             <div class="card-head" style="margin-top:14px;">
-              <h4>Tailscale Funnel (Persistent Endpoint)</h4>
+              <h4>Option A — Tailscale Funnel (Permanent HTTPS)</h4>
               <div class="row-gap">
-                <span id="tunnel-pill" class="pill offline">Not Activated</span>
+                <span id="tunnel-pill" class="pill offline">NOT INSTALLED</span>
                 <button id="btn-test-ts" class="btn secondary sm">Test MCP Connection</button>
-                <button id="btn-ts-funnel" class="btn primary sm">Activate Permanent URL</button>
+                <button id="btn-ts-funnel" class="btn primary sm">Activate Funnel</button>
               </div>
             </div>
-            <label class="field-label">Permanent HTTPS MCP URL (Set once — stays the same across restarts)</label>
+            <div id="ts-error-msg" class="wizard-msg" style="margin-bottom:8px;"></div>
+            <label class="field-label">Permanent HTTPS MCP URL</label>
             <div class="copy-row">
-              <input id="input-public-url" type="text" readonly placeholder="Run Setup Wizard or click 'Activate Permanent URL'..." />
+              <input id="input-public-url" type="text" readonly placeholder="Sign in to Tailscale and click 'Activate Funnel'..." />
               <button class="btn primary sm" data-copy-from="input-public-url">Copy URL</button>
             </div>
           </div>
 
-          <!-- OPTION B PANEL: CLOUDFLARE QUICK TUNNEL -->
-          <div id="panel-cloudflare" class="provider-panel hidden">
+          <!-- OPTION B PANEL: CLOUDFLARE NAMED TUNNEL -->
+          <div id="panel-cloudflare_named" class="provider-panel hidden">
+            <div class="cf-steps" style="margin-top:12px;">
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>1. Binary &amp; Cloudflare Account Auth</h4>
+                  <div class="row-gap">
+                    <span id="cfn-state-pill" class="pill offline">NOT INSTALLED</span>
+                    <button id="btn-cfn-install" class="btn secondary sm">Install cloudflared</button>
+                    <button id="btn-cfn-login" class="btn secondary sm">Cloudflare Login</button>
+                  </div>
+                </div>
+                <div id="cfn-info-text" class="subtitle">Install <code>cloudflared</code> and authenticate your Cloudflare account to configure a permanent Named Tunnel.</div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>2. Named Tunnel &amp; Hostname Configuration</h4>
+                  <button id="btn-cfn-configure" class="btn secondary sm">Save &amp; Route DNS</button>
+                </div>
+                <div class="named-form-grid">
+                  <input id="input-cfn-name" type="text" placeholder="Tunnel Name (e.g. super-desktop-remote)" />
+                  <input id="input-cfn-host" type="text" placeholder="Hostname (e.g. mcp.yourdomain.com)" />
+                </div>
+              </div>
+              <div class="cf-step-box">
+                <div class="card-head">
+                  <h4>3. Start, Stop &amp; Validate Named Tunnel</h4>
+                  <div class="row-gap">
+                    <button id="btn-cfn-start" class="btn primary sm">Start Named Tunnel</button>
+                    <button id="btn-cfn-stop" class="btn danger sm hidden">Stop Tunnel</button>
+                    <button id="btn-cfn-test" class="btn secondary sm">Test MCP Connection</button>
+                  </div>
+                </div>
+                <div id="cfn-error-msg" class="wizard-msg" style="margin-bottom:8px;"></div>
+                <div class="copy-row">
+                  <input id="input-cfn-url" type="text" readonly placeholder="Configured permanent https://<hostname>/mcp URL..." />
+                  <button class="btn primary sm" data-copy-from="input-cfn-url">Copy URL</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- OPTION C PANEL: CLOUDFLARE QUICK TUNNEL -->
+          <div id="panel-cloudflare_quick" class="provider-panel hidden">
             <div class="cf-warning-strip">
               <b>Temporary &amp; Experimental (JSON-only):</b> Cloudflare Quick Tunnel assigns a new random <code>*.trycloudflare.com</code> URL whenever restarted and does not support SSE streaming. Update your AI client connector each time the URL changes.
             </div>

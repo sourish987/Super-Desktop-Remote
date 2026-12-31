@@ -1,10 +1,23 @@
+'use strict';
+
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
-const { exec, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const eventBus = require('./event-bus');
+const {
+  TUNNEL_MODES,
+  TUNNEL_STATES,
+  isValidationPassed,
+  evaluateTailscaleState,
+  evaluateCloudflareNamedState,
+  evaluateCloudflareQuickState,
+  psSingleQuote,
+  buildVisiblePowerShellLauncherArgs,
+} = require('./tunnel-state-machine');
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github.com',
@@ -13,14 +26,53 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'release-assets.githubusercontent.com',
 ]);
 const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
+const SAFE_TUNNEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$/;
+const SAFE_HOSTNAME_RE = /^(?=.{4,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
 
-function execPromise(cmd, timeout = 12000) {
+function execFilePromise(file, args = [], timeout = 12000) {
   return new Promise((resolve) => {
-    exec(cmd, { windowsHide: true, timeout }, (err, stdout, stderr) => {
+    execFile(file, args, { windowsHide: true, timeout }, (err, stdout, stderr) => {
       resolve({
         ok: !err,
+        code: err && typeof err.code === 'number' ? err.code : err ? 1 : 0,
         stdout: (stdout || '').trim(),
         stderr: (stderr || '').trim(),
+        error: err ? err.message : null,
+      });
+    });
+  });
+}
+
+function launchVisiblePowerShell(innerScript, { source = 'tunnel', noExit = true } = {}) {
+  return new Promise((resolve) => {
+    const argv = buildVisiblePowerShellLauncherArgs(innerScript, { noExit });
+    let proc;
+    try {
+      proc = spawn('powershell.exe', argv, { windowsHide: true });
+    } catch (err) {
+      eventBus.log('error', source, `Failed to spawn PowerShell launcher: ${err.message}`);
+      return resolve({ ok: false, code: 1, stdout: '', stderr: err.message, pid: null });
+    }
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    proc.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    proc.on('error', (err) => {
+      eventBus.log('error', source, `PowerShell launcher error: ${err.message}`);
+      resolve({ ok: false, code: 1, stdout: stdout.trim(), stderr: err.message, pid: null });
+    });
+    proc.on('close', (code) => {
+      const m = stdout.match(/LAUNCHED_PID=(\d+)/);
+      const launchedPid = m ? Number(m[1]) : null;
+      if (code !== 0) {
+        eventBus.log('error', source, `PowerShell launcher exited with code ${code}: ${stderr.trim() || stdout.trim()}`);
+      }
+      resolve({
+        ok: code === 0,
+        code: Number(code || 0),
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+        pid: launchedPid,
       });
     });
   });
@@ -68,32 +120,83 @@ function httpRequestJson(targetUrl, method = 'GET', bodyObj = null, headers = {}
 
 class TunnelManager {
   constructor(userDataPath) {
+    this.userDataPath = userDataPath;
     this.binDir = path.join(userDataPath, 'bin');
     this.localCloudflared = path.join(this.binDir, 'cloudflared.exe');
-    this.activeProvider = null; // 'tailscale' | 'cloudflare' | null
+    this.namedConfigPath = path.join(userDataPath, 'cloudflared-named.yml');
+
+    this.activeProvider = null; // 'tailscale' | 'cloudflare_named' | 'cloudflare_quick' | null
     this.publicUrl = null;
     this.running = false;
-    this.cfProc = null;
-    this.cfState = 'stopped'; // stopped | starting | validating | connected | warning | failed
-    this.lastValidation = null;
+
+    this.cfQuickProc = null;
+    this.cfNamedProc = null;
+    this.cfQuickSessionStartedAt = null;
+    this.cfNamedSessionStartedAt = null;
+
+    // Independent per-mode state tracking (zero cross-mode leakage)
+    this.modeStates = {
+      [TUNNEL_MODES.TAILSCALE]: {
+        state: TUNNEL_STATES.NOT_INSTALLED,
+        inFlightAction: null,
+        lastError: null,
+        wasStopped: false,
+        endpointUrl: null,
+        validation: null,
+      },
+      [TUNNEL_MODES.CLOUDFLARE_NAMED]: {
+        state: TUNNEL_STATES.NOT_INSTALLED,
+        inFlightAction: null,
+        lastError: null,
+        wasStopped: false,
+        endpointUrl: null,
+        validation: null,
+      },
+      [TUNNEL_MODES.CLOUDFLARE_QUICK]: {
+        state: TUNNEL_STATES.NOT_INSTALLED,
+        inFlightAction: null,
+        lastError: null,
+        wasStopped: false,
+        endpointUrl: null,
+        validation: null,
+      },
+    };
+  }
+
+  getModeState(mode) {
+    const normalized = mode === 'cloudflare' ? TUNNEL_MODES.CLOUDFLARE_QUICK : mode;
+    return this.modeStates[normalized] || null;
   }
 
   getStatus() {
+    const active = this.activeProvider ? this.modeStates[this.activeProvider] : null;
     const mcpUrl = this.publicUrl ? `${this.publicUrl.replace(/\/+$/, '')}/mcp` : null;
     return {
       running: this.running,
       provider: this.activeProvider,
+      state: active ? active.state : TUNNEL_STATES.STOPPED,
       publicUrl: this.publicUrl,
       mcpUrl,
-      cfState: this.cfState,
-      lastValidation: this.lastValidation,
-      temporary: this.activeProvider === 'cloudflare',
+      lastValidation: active ? active.validation : null,
+      lastError: active ? active.lastError : null,
+      temporary: this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK,
+      sessionStartedAt:
+        this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK
+          ? this.cfQuickSessionStartedAt
+          : this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED
+            ? this.cfNamedSessionStartedAt
+            : null,
+      modes: {
+        tailscale: { ...this.modeStates.tailscale },
+        cloudflare_named: { ...this.modeStates.cloudflare_named },
+        cloudflare_quick: { ...this.modeStates.cloudflare_quick },
+      },
     };
   }
 
-  /* ================= TAILSCALE PROVIDER (PRIMARY / PERSISTENT) ================= */
+  /* ================= OPTION A: TAILSCALE FUNNEL (PERMANENT HTTPS) ================= */
   async resolveTailscale() {
-    const res = await execPromise('where.exe tailscale.exe', 5000);
+    const res = await execFilePromise('where.exe', ['tailscale.exe'], 5000);
     if (res.ok && res.stdout) return res.stdout.split(/\r?\n/)[0].trim();
     const stdPath = 'C:\\Program Files\\Tailscale\\tailscale.exe';
     if (fs.existsSync(stdPath)) return stdPath;
@@ -101,87 +204,241 @@ class TunnelManager {
   }
 
   async getTailscaleInfo() {
+    const slot = this.modeStates.tailscale;
     const tsPath = await this.resolveTailscale();
     if (!tsPath) {
+      slot.endpointUrl = null;
+      slot.state = evaluateTailscaleState({
+        installed: false,
+        inFlightAction: slot.inFlightAction,
+        lastError: slot.lastError,
+      });
       return {
         installed: false,
+        path: '',
+        authenticated: false,
         loggedIn: false,
+        connected: false,
+        backendState: 'NotInstalled',
         dnsName: null,
         funnelActive: false,
         mcpUrl: null,
+        state: slot.state,
+        validation: slot.validation,
+        lastError: slot.lastError,
       };
     }
 
-    const statusRes = await execPromise(`"${tsPath}" status --json`, 6000);
-    let loggedIn = false;
+    const statusRes = await execFilePromise(tsPath, ['status', '--json'], 6000);
+    let backendState = 'Unknown';
+    let authenticated = false;
+    let connected = false;
     let dnsName = null;
     if (statusRes.ok && statusRes.stdout) {
       try {
         const data = JSON.parse(statusRes.stdout);
-        loggedIn = data.BackendState === 'Running';
+        backendState = String(data.BackendState || 'Unknown');
         if (data.Self && data.Self.DNSName) {
           dnsName = String(data.Self.DNSName).replace(/\.$/, '');
         }
+        const needsLogin = backendState === 'NeedsLogin' || backendState === 'NoState';
+        authenticated = !needsLogin && Boolean(dnsName || data.Self?.UserID);
+        connected = backendState === 'Running' && data.Self?.Online !== false && Boolean(dnsName);
       } catch {}
     }
 
-    const funnelRes = await execPromise(`"${tsPath}" funnel status`, 6000);
+    const funnelRes = await execFilePromise(tsPath, ['funnel', 'status'], 6000);
     const funnelActive = funnelRes.ok && /Funnel on/i.test(funnelRes.stdout);
     const mcpUrl = dnsName ? `https://${dnsName}/mcp` : null;
 
-    if (funnelActive && dnsName && this.activeProvider !== 'cloudflare') {
-      this.activeProvider = 'tailscale';
+    if (connected && slot.inFlightAction === 'authenticating') {
+      slot.inFlightAction = null;
+      slot.lastError = null;
+    }
+    slot.endpointUrl = funnelActive && mcpUrl ? mcpUrl : null;
+    if (!funnelActive) {
+      slot.validation = null;
+    }
+
+    slot.state = evaluateTailscaleState({
+      installed: true,
+      authenticated,
+      connected,
+      funnelActive,
+      endpointUrl: slot.endpointUrl,
+      validation: slot.validation,
+      inFlightAction: slot.inFlightAction,
+      lastError: slot.lastError,
+      wasStopped: slot.wasStopped,
+    });
+
+    if (funnelActive && dnsName && this.activeProvider === TUNNEL_MODES.TAILSCALE) {
       this.running = true;
       this.publicUrl = `https://${dnsName}`;
-    } else if (!funnelActive && this.activeProvider === 'tailscale') {
+    } else if (!funnelActive && this.activeProvider === TUNNEL_MODES.TAILSCALE) {
       this.running = false;
     }
 
-    return { installed: true, path: tsPath, loggedIn, dnsName, funnelActive, mcpUrl };
+    return {
+      installed: true,
+      path: tsPath,
+      authenticated,
+      loggedIn: connected,
+      connected,
+      backendState,
+      dnsName,
+      funnelActive,
+      mcpUrl,
+      state: slot.state,
+      validation: slot.validation,
+      lastError: slot.lastError,
+    };
   }
 
   async installTailscale() {
-    eventBus.log('info', 'tailscale', 'Launching Tailscale installer via winget...');
-    const cmd = `Start-Process powershell.exe -ArgumentList '-NoExit','-Command','Write-Host "Installing Tailscale (Primary Permanent HTTPS Bridge)..." -ForegroundColor Cyan; winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements'`;
-    return execPromise(`powershell.exe -NoProfile -Command "${cmd}"`, 10000);
+    const slot = this.modeStates.tailscale;
+    slot.lastError = null;
+    slot.wasStopped = false;
+    eventBus.log('info', 'tailscale', 'Launching Tailscale installer via winget (EncodedCommand)...');
+    const script = [
+      `Write-Host ${psSingleQuote('Installing Tailscale (Permanent HTTPS Tunnel)...')} -ForegroundColor Cyan`,
+      `winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements`,
+      `$code = $LASTEXITCODE`,
+      `if ($code -eq 0) {`,
+      `  Write-Host ${psSingleQuote('Tailscale installation finished. Return to Super-Desktop-Remote to sign in and connect.')} -ForegroundColor Green`,
+      `} else {`,
+      `  Write-Host ("Tailscale installer exited with code " + $code) -ForegroundColor Red`,
+      `}`,
+      `exit $code`,
+    ].join('\n');
+    const res = await launchVisiblePowerShell(script, { source: 'tailscale', noExit: true });
+    if (!res.ok) {
+      slot.lastError = res.stderr || 'Failed to launch Tailscale installer.';
+      slot.state = TUNNEL_STATES.FAILED;
+      eventBus.emit('tunnel_status', this.getStatus());
+    }
+    return res;
   }
 
   async openTailscaleLogin() {
+    const slot = this.modeStates.tailscale;
     const tsPath = await this.resolveTailscale();
-    if (!tsPath) throw new Error('Tailscale is not installed yet.');
+    if (!tsPath) {
+      slot.lastError = 'Tailscale is not installed yet.';
+      slot.state = TUNNEL_STATES.NOT_INSTALLED;
+      throw new Error(slot.lastError);
+    }
+    slot.inFlightAction = 'authenticating';
+    slot.lastError = null;
+    slot.state = TUNNEL_STATES.AUTHENTICATING;
+    eventBus.emit('tunnel_status', this.getStatus());
     eventBus.log('info', 'tailscale', 'Opening Tailscale sign-in flow in browser...');
-    const cmd = `Start-Process powershell.exe -ArgumentList '-NoExit','-Command','Write-Host "Sign in with your free Google/GitHub/Microsoft account in the browser..." -ForegroundColor Cyan; & "${tsPath}" up'`;
-    return execPromise(`powershell.exe -NoProfile -Command "${cmd}"`, 10000);
+
+    const script = [
+      `Write-Host ${psSingleQuote('Sign in with your Tailscale account in the browser and connect this PC to your Tailnet...')} -ForegroundColor Cyan`,
+      `& ${psSingleQuote(tsPath)} up`,
+      `$code = $LASTEXITCODE`,
+      `if ($code -eq 0) {`,
+      `  Write-Host ${psSingleQuote('Tailscale sign-in & Tailnet connection completed. Return to Super-Desktop-Remote.')} -ForegroundColor Green`,
+      `} else {`,
+      `  Write-Host ("tailscale up exited with code " + $code) -ForegroundColor Red`,
+      `}`,
+      `exit $code`,
+    ].join('\n');
+    const res = await launchVisiblePowerShell(script, { source: 'tailscale', noExit: true });
+    if (!res.ok) {
+      slot.inFlightAction = null;
+      slot.lastError = res.stderr || 'Failed to open Tailscale sign-in window.';
+      slot.state = TUNNEL_STATES.FAILED;
+      eventBus.emit('tunnel_status', this.getStatus());
+      throw new Error(slot.lastError);
+    }
+    return res;
   }
 
-  async startTailscaleFunnel(port) {
-    await this.stopCloudflare();
+  async startTailscaleFunnel(port, authToken = '', requireAuth = true) {
+    const slot = this.modeStates.tailscale;
+    slot.lastError = null;
+    slot.wasStopped = false;
+    slot.validation = null;
+
     const ts = await this.getTailscaleInfo();
-    if (!ts.installed) throw new Error('Tailscale is not installed yet.');
-    if (!ts.loggedIn || !ts.dnsName) throw new Error('Please sign in to Tailscale first.');
+    if (!ts.installed) {
+      slot.state = TUNNEL_STATES.NOT_INSTALLED;
+      slot.lastError = 'Tailscale is not installed yet.';
+      throw new Error(slot.lastError);
+    }
+    if (!ts.authenticated) {
+      slot.state = TUNNEL_STATES.AUTHENTICATION_REQUIRED;
+      slot.lastError = 'Tailscale account authentication is required before activating Funnel.';
+      throw new Error(slot.lastError);
+    }
+    if (!ts.connected || !ts.dnsName) {
+      slot.state = TUNNEL_STATES.AUTHENTICATED;
+      slot.lastError = 'This Windows PC is not connected to your Tailnet yet.';
+      throw new Error(slot.lastError);
+    }
+
+    // Stop other active local tunnels cleanly (never corrupting their saved config)
+    await this.stopCloudflareQuick();
+    await this.stopCloudflareNamed();
+
+    slot.inFlightAction = 'activating';
+    slot.state = TUNNEL_STATES.ACTIVATING;
+    this.activeProvider = TUNNEL_MODES.TAILSCALE;
+    eventBus.emit('tunnel_status', this.getStatus());
 
     eventBus.log('info', 'tailscale', `Activating permanent Tailscale Funnel -> http://127.0.0.1:${port}`);
-    const res = await execPromise(`"${ts.path}" funnel --bg ${Number(port)}`, 15000);
+    const res = await execFilePromise(ts.path, ['funnel', '--bg', String(Number(port))], 15000);
     if (!res.ok) {
       const msg = res.stderr || res.stdout || 'Tailscale Funnel could not start.';
+      slot.inFlightAction = null;
+      slot.lastError = msg;
+      slot.state = TUNNEL_STATES.FAILED;
+      this.running = false;
+      this.publicUrl = null;
       eventBus.log('error', 'tailscale', `Funnel activation failed: ${msg}`);
+      eventBus.emit('tunnel_status', this.getStatus());
       throw new Error(msg);
     }
 
-    this.activeProvider = 'tailscale';
+    const publicBase = `https://${ts.dnsName}`;
+    const mcpUrl = `${publicBase}/mcp`;
+    this.publicUrl = publicBase;
     this.running = true;
-    this.publicUrl = `https://${ts.dnsName}`;
-    eventBus.log('info', 'tailscale', `Permanent HTTPS MCP URL active: ${this.publicUrl}/mcp`);
+    slot.endpointUrl = mcpUrl;
+    slot.inFlightAction = 'validating';
+    slot.state = TUNNEL_STATES.VALIDATING;
+    eventBus.emit('tunnel_status', this.getStatus());
+
+    const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.TAILSCALE);
+    slot.inFlightAction = null;
+    slot.validation = check;
+    if (isValidationPassed(check)) {
+      slot.state = TUNNEL_STATES.READY;
+      slot.lastError = null;
+      eventBus.log('info', 'tailscale', `Tailscale Funnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
+    } else {
+      slot.state = TUNNEL_STATES.FAILED;
+      slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
+      eventBus.log('error', 'tailscale', slot.lastError);
+    }
     eventBus.emit('tunnel_status', this.getStatus());
     return this.getStatus();
   }
 
   async stopTailscaleFunnel() {
+    const slot = this.modeStates.tailscale;
     const tsPath = await this.resolveTailscale();
     if (tsPath) {
-      await execPromise(`"${tsPath}" funnel --https=443 off`, 8000);
+      await execFilePromise(tsPath, ['funnel', '--https=443', 'off'], 8000);
     }
-    if (this.activeProvider === 'tailscale') {
+    slot.inFlightAction = null;
+    slot.validation = null;
+    slot.endpointUrl = null;
+    slot.wasStopped = true;
+    slot.state = TUNNEL_STATES.STOPPED;
+    if (this.activeProvider === TUNNEL_MODES.TAILSCALE) {
       this.running = false;
       this.activeProvider = null;
       this.publicUrl = null;
@@ -191,22 +448,44 @@ class TunnelManager {
     return this.getStatus();
   }
 
-  /* ================= CLOUDFLARE PROVIDER (SECONDARY / TEMPORARY) ================= */
+  /* ================= SHARED CLOUDFLARED BINARY (OPTIONS B & C) ================= */
   async resolveCloudflared() {
     if (fs.existsSync(this.localCloudflared)) return this.localCloudflared;
-    const res = await execPromise('where.exe cloudflared.exe', 5000);
+    const res = await execFilePromise('where.exe', ['cloudflared.exe'], 5000);
     if (res.ok && res.stdout) return res.stdout.split(/\r?\n/)[0].trim();
     return null;
   }
 
   async getCloudflareInfo() {
     const cfPath = await this.resolveCloudflared();
-    if (!cfPath) return { installed: false, path: '', version: 'Not installed' };
-    const ver = await execPromise(`"${cfPath}" --version`, 5000);
+    if (!cfPath) {
+      this.modeStates.cloudflare_quick.state = evaluateCloudflareQuickState({
+        installed: false,
+        lastError: this.modeStates.cloudflare_quick.lastError,
+      });
+      return {
+        installed: false,
+        path: '',
+        version: 'Not installed',
+        quickState: this.modeStates.cloudflare_quick.state,
+      };
+    }
+    const ver = await execFilePromise(cfPath, ['--version'], 5000);
+    const qSlot = this.modeStates.cloudflare_quick;
+    qSlot.state = evaluateCloudflareQuickState({
+      installed: true,
+      processRunning: !!this.cfQuickProc,
+      endpointUrl: qSlot.endpointUrl,
+      validation: qSlot.validation,
+      inFlightAction: qSlot.inFlightAction,
+      lastError: qSlot.lastError,
+      wasStopped: qSlot.wasStopped,
+    });
     return {
       installed: true,
       path: cfPath,
       version: (ver.stdout || '').split(/\r?\n/)[0] || 'Installed',
+      quickState: qSlot.state,
     };
   }
 
@@ -216,7 +495,7 @@ class TunnelManager {
       apiUrl,
       'GET',
       null,
-      { 'User-Agent': 'Super-Desktop-Remote/1.3.0', Accept: 'application/vnd.github+json' },
+      { 'User-Agent': 'Super-Desktop-Remote/1.4.0', Accept: 'application/vnd.github+json' },
       12000
     );
     if (res.status !== 200 || !Array.isArray(res.json?.assets)) {
@@ -285,7 +564,7 @@ class TunnelManager {
 
         const req = https.get(
           targetUrl,
-          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.3.0' }, timeout: 30000 },
+          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.4.0' }, timeout: 30000 },
           (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
               res.resume();
@@ -334,7 +613,7 @@ class TunnelManager {
                   eventBus.emit('prereq_progress', {
                     id: 'cloudflared',
                     percent: 100,
-                    status: 'Installed & SHA-256 Verified',
+                    status: 'Binary Installed & SHA-256 Verified (Not Active Yet)',
                   });
                   resolve({ ok: true, path: this.localCloudflared, sha256: actualSha });
                 } catch (err) {
@@ -352,74 +631,426 @@ class TunnelManager {
     });
   }
 
-  async testMcpEndpoint(mcpUrl, authToken, requireAuth = true) {
-    const cleanMcp = String(mcpUrl || '').trim();
-    const healthUrl = cleanMcp.replace(/\/mcp\/?$/i, '/health');
-    const authHeaders = requireAuth && authToken ? { Authorization: `Bearer ${authToken}` } : {};
-    const report = {
-      url: cleanMcp,
-      ts: new Date().toISOString(),
-      healthOk: false,
-      initializeOk: false,
-      toolsListOk: false,
-      toolsCount: 0,
-      sseNote: 'Cloudflare Quick Tunnel does not support SSE streams; POST JSON-RPC mode is used.',
-      error: null,
-    };
-
-    try {
-      const h = await httpRequestJson(healthUrl, 'GET', null, {}, 8000);
-      report.healthOk = h.status === 200 && !!h.json?.ok;
-
-      const initRes = await httpRequestJson(
-        cleanMcp,
-        'POST',
-        {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.1.0' } },
-        },
-        authHeaders,
-        10000
-      );
-      report.initializeOk = initRes.status === 200 && !!initRes.json?.result?.serverInfo;
-
-      const listRes = await httpRequestJson(
-        cleanMcp,
-        'POST',
-        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-        authHeaders,
-        10000
-      );
-      if (listRes.status === 200 && Array.isArray(listRes.json?.result?.tools)) {
-        report.toolsListOk = true;
-        report.toolsCount = listRes.json.result.tools.length;
-      }
-      if (!report.healthOk || !report.initializeOk || !report.toolsListOk) {
-        report.error = `health=${report.healthOk} init=${report.initializeOk} tools=${report.toolsListOk}`;
-      }
-    } catch (err) {
-      report.error = err.message;
-    }
-
-    this.lastValidation = report;
-    return report;
+  /* ================= OPTION B: CLOUDFLARE NAMED TUNNEL (PERMANENT HTTPS) ================= */
+  getCloudflaredCertPath() {
+    return path.join(os.homedir(), '.cloudflared', 'cert.pem');
   }
 
-  async startCloudflareQuick(port, authToken, requireAuth = true) {
-    await this.stopCloudflare();
+  async getCloudflareNamedInfo(savedNamedCfg = {}) {
+    const slot = this.modeStates.cloudflare_named;
     const cfPath = await this.resolveCloudflared();
     if (!cfPath) {
-      throw new Error('cloudflared.exe is not installed yet. Click "Install cloudflared" first.');
+      slot.state = evaluateCloudflareNamedState({
+        installed: false,
+        lastError: slot.lastError,
+      });
+      return {
+        installed: false,
+        path: '',
+        authenticated: false,
+        tunnels: [],
+        tunnelConfigured: false,
+        tunnelRunning: false,
+        tunnelName: savedNamedCfg.tunnelName || '',
+        tunnelId: savedNamedCfg.tunnelId || '',
+        hostname: savedNamedCfg.hostname || '',
+        configPath: savedNamedCfg.configPath || '',
+        mcpUrl: null,
+        state: slot.state,
+        validation: slot.validation,
+        lastError: slot.lastError,
+      };
     }
 
-    this.activeProvider = 'cloudflare';
-    this.cfState = 'starting';
+    const certExists = fs.existsSync(this.getCloudflaredCertPath());
+    let tunnels = [];
+    let authenticated = certExists;
+    if (certExists) {
+      const listRes = await execFilePromise(cfPath, ['tunnel', 'list', '--output', 'json'], 8000);
+      if (listRes.ok && listRes.stdout) {
+        try {
+          const parsed = JSON.parse(listRes.stdout);
+          if (Array.isArray(parsed)) {
+            tunnels = parsed.map((t) => ({ id: t.id, name: t.name }));
+            authenticated = true;
+          }
+        } catch {}
+      }
+    }
+
+    if (authenticated && slot.inFlightAction === 'authenticating') {
+      slot.inFlightAction = null;
+      slot.lastError = null;
+    }
+
+    const tunnelConfigured = Boolean(
+      savedNamedCfg.tunnelName &&
+      savedNamedCfg.hostname &&
+      savedNamedCfg.configPath &&
+      fs.existsSync(savedNamedCfg.configPath)
+    );
+    const tunnelRunning = !!this.cfNamedProc;
+    const mcpUrl = savedNamedCfg.hostname ? `https://${savedNamedCfg.hostname}/mcp` : null;
+    if (tunnelRunning && mcpUrl) slot.endpointUrl = mcpUrl;
+
+    slot.state = evaluateCloudflareNamedState({
+      installed: true,
+      authenticated,
+      tunnelConfigured,
+      tunnelRunning,
+      endpointUrl: slot.endpointUrl,
+      validation: slot.validation,
+      inFlightAction: slot.inFlightAction,
+      lastError: slot.lastError,
+      wasStopped: slot.wasStopped,
+    });
+
+    return {
+      installed: true,
+      path: cfPath,
+      authenticated,
+      tunnels,
+      tunnelConfigured,
+      tunnelRunning,
+      tunnelName: savedNamedCfg.tunnelName || '',
+      tunnelId: savedNamedCfg.tunnelId || '',
+      hostname: savedNamedCfg.hostname || '',
+      configPath: savedNamedCfg.configPath || '',
+      mcpUrl,
+      state: slot.state,
+      validation: slot.validation,
+      lastError: slot.lastError,
+    };
+  }
+
+  async loginCloudflareNamed() {
+    const slot = this.modeStates.cloudflare_named;
+    const cfPath = await this.resolveCloudflared();
+    if (!cfPath) {
+      slot.lastError = 'cloudflared.exe is not installed yet.';
+      slot.state = TUNNEL_STATES.NOT_INSTALLED;
+      throw new Error(slot.lastError);
+    }
+    slot.inFlightAction = 'authenticating';
+    slot.lastError = null;
+    slot.state = TUNNEL_STATES.AUTHENTICATING;
+    eventBus.emit('tunnel_status', this.getStatus());
+    eventBus.log('info', 'cloudflare_named', 'Launching Cloudflare account authentication (cloudflared tunnel login)...');
+
+    const script = [
+      `Write-Host ${psSingleQuote('Sign in to your Cloudflare account in the browser and authorize your zone for Named Tunnel...')} -ForegroundColor Cyan`,
+      `& ${psSingleQuote(cfPath)} tunnel login`,
+      `$code = $LASTEXITCODE`,
+      `if ($code -eq 0) {`,
+      `  Write-Host ${psSingleQuote('Cloudflare Named Tunnel authentication complete! Return to Super-Desktop-Remote.')} -ForegroundColor Green`,
+      `} else {`,
+      `  Write-Host ("cloudflared tunnel login exited with code " + $code) -ForegroundColor Red`,
+      `}`,
+      `exit $code`,
+    ].join('\n');
+    const res = await launchVisiblePowerShell(script, { source: 'cloudflare_named', noExit: true });
+    if (!res.ok) {
+      slot.inFlightAction = null;
+      slot.lastError = res.stderr || 'Failed to launch Cloudflare login window.';
+      slot.state = TUNNEL_STATES.FAILED;
+      eventBus.emit('tunnel_status', this.getStatus());
+      throw new Error(slot.lastError);
+    }
+    return res;
+  }
+
+  async configureCloudflareNamed({ tunnelName, hostname, port = 8787 }) {
+    const slot = this.modeStates.cloudflare_named;
+    slot.lastError = null;
+    const cleanName = String(tunnelName || '').trim();
+    const cleanHost = String(hostname || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    if (!SAFE_TUNNEL_NAME_RE.test(cleanName)) {
+      throw new Error('Invalid Tunnel Name. Use 2-63 alphanumeric characters, dots, hyphens, or underscores.');
+    }
+    if (!SAFE_HOSTNAME_RE.test(cleanHost)) {
+      throw new Error('Invalid Hostname. Provide a valid domain/subdomain such as mcp.example.com.');
+    }
+
+    const cfPath = await this.resolveCloudflared();
+    if (!cfPath) throw new Error('cloudflared.exe is not installed yet.');
+    if (!fs.existsSync(this.getCloudflaredCertPath())) {
+      slot.state = TUNNEL_STATES.AUTHENTICATION_REQUIRED;
+      throw new Error('Cloudflare account authentication is required first (run Cloudflare Login).');
+    }
+
+    // Check existing tunnels
+    let tunnelId = '';
+    const listRes = await execFilePromise(cfPath, ['tunnel', 'list', '--output', 'json'], 10000);
+    if (listRes.ok && listRes.stdout) {
+      try {
+        const list = JSON.parse(listRes.stdout);
+        const found = Array.isArray(list) ? list.find((t) => t.name === cleanName) : null;
+        if (found && found.id) tunnelId = found.id;
+      } catch {}
+    }
+
+    if (!tunnelId) {
+      eventBus.log('info', 'cloudflare_named', `Creating Cloudflare Named Tunnel "${cleanName}"...`);
+      const createRes = await execFilePromise(cfPath, ['tunnel', 'create', cleanName], 15000);
+      if (!createRes.ok) {
+        const msg = createRes.stderr || createRes.stdout || 'Failed to create Cloudflare Named Tunnel.';
+        slot.lastError = msg;
+        slot.state = TUNNEL_STATES.FAILED;
+        throw new Error(msg);
+      }
+      const idMatch = (createRes.stdout + '\n' + createRes.stderr).match(
+        /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+      );
+      if (idMatch) tunnelId = idMatch[1];
+    }
+
+    if (!tunnelId) {
+      throw new Error(`Could not determine Tunnel ID for "${cleanName}".`);
+    }
+
+    // Route DNS hostname to tunnel
+    eventBus.log('info', 'cloudflare_named', `Routing DNS ${cleanHost} -> ${cleanName}...`);
+    const routeRes = await execFilePromise(cfPath, ['tunnel', 'route', 'dns', '--overwrite-dns', cleanName, cleanHost], 15000);
+    if (!routeRes.ok) {
+      const msg = routeRes.stderr || routeRes.stdout || 'Failed to configure DNS route for Named Tunnel.';
+      slot.lastError = msg;
+      slot.state = TUNNEL_STATES.FAILED;
+      throw new Error(msg);
+    }
+
+    const credFile = path.join(os.homedir(), '.cloudflared', `${tunnelId}.json`);
+    const yml = [
+      `tunnel: ${tunnelId}`,
+      fs.existsSync(credFile) ? `credentials-file: ${credFile}` : '',
+      `ingress:`,
+      `  - hostname: ${cleanHost}`,
+      `    service: http://127.0.0.1:${Number(port)}`,
+      `  - service: http_status:404`,
+      ``,
+    ].filter(Boolean).join('\n');
+
+    fs.mkdirSync(this.userDataPath, { recursive: true });
+    fs.writeFileSync(this.namedConfigPath, yml, 'utf8');
+
+    const result = {
+      tunnelName: cleanName,
+      tunnelId,
+      hostname: cleanHost,
+      configPath: this.namedConfigPath,
+      mcpUrl: `https://${cleanHost}/mcp`,
+    };
+    eventBus.log('info', 'cloudflare_named', `Named Tunnel configured: ${cleanName} (${cleanHost})`);
+    return result;
+  }
+
+  async startCloudflareNamed(namedCfg, port, authToken = '', requireAuth = true) {
+    const slot = this.modeStates.cloudflare_named;
+    slot.lastError = null;
+    slot.wasStopped = false;
+    slot.validation = null;
+
+    const cfPath = await this.resolveCloudflared();
+    if (!cfPath) {
+      slot.state = TUNNEL_STATES.NOT_INSTALLED;
+      slot.lastError = 'cloudflared.exe is not installed yet.';
+      throw new Error(slot.lastError);
+    }
+    if (!namedCfg || !namedCfg.tunnelName || !namedCfg.hostname || !namedCfg.configPath) {
+      slot.state = TUNNEL_STATES.AUTHENTICATED;
+      slot.lastError = 'Named Tunnel is not configured yet (provide tunnel name & hostname first).';
+      throw new Error(slot.lastError);
+    }
+    if (!fs.existsSync(namedCfg.configPath)) {
+      slot.state = TUNNEL_STATES.FAILED;
+      slot.lastError = `Named Tunnel config file missing: ${namedCfg.configPath}`;
+      throw new Error(slot.lastError);
+    }
+
+    await this.stopCloudflareNamed();
+    await this.stopCloudflareQuick();
+
+    const publicBase = `https://${namedCfg.hostname}`;
+    const mcpUrl = `${publicBase}/mcp`;
+    this.activeProvider = TUNNEL_MODES.CLOUDFLARE_NAMED;
+    this.publicUrl = publicBase;
+    this.running = true;
+    this.cfNamedSessionStartedAt = new Date().toISOString();
+    slot.endpointUrl = mcpUrl;
+    slot.inFlightAction = 'activating';
+    slot.state = TUNNEL_STATES.ACTIVATING;
+    eventBus.emit('tunnel_status', this.getStatus());
+    eventBus.log('info', 'cloudflare_named', `Starting Named Tunnel "${namedCfg.tunnelName}" -> ${mcpUrl}`);
+
+    return new Promise((resolve, reject) => {
+      let proc;
+      try {
+        proc = spawn(
+          cfPath,
+          ['tunnel', '--no-autoupdate', '--config', namedCfg.configPath, 'run', namedCfg.tunnelId || namedCfg.tunnelName],
+          { windowsHide: true }
+        );
+      } catch (err) {
+        slot.inFlightAction = null;
+        slot.lastError = `Failed to spawn cloudflared Named Tunnel: ${err.message}`;
+        slot.state = TUNNEL_STATES.FAILED;
+        this.running = false;
+        this.publicUrl = null;
+        eventBus.emit('tunnel_status', this.getStatus());
+        return reject(new Error(slot.lastError));
+      }
+      this.cfNamedProc = proc;
+      let settled = false;
+      let validationStarted = false;
+      const lineBuffers = { stdout: '', stderr: '' };
+
+      const triggerValidation = () => {
+        if (validationStarted) return;
+        validationStarted = true;
+        slot.inFlightAction = 'validating';
+        slot.state = TUNNEL_STATES.VALIDATING;
+        eventBus.emit('tunnel_status', this.getStatus());
+        setTimeout(async () => {
+          const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_NAMED);
+          slot.inFlightAction = null;
+          slot.validation = check;
+          if (isValidationPassed(check)) {
+            slot.state = TUNNEL_STATES.READY;
+            slot.lastError = null;
+            eventBus.log('info', 'cloudflare_named', `Named Tunnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
+          } else {
+            slot.state = TUNNEL_STATES.FAILED;
+            slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
+            eventBus.log('error', 'cloudflare_named', slot.lastError);
+          }
+          eventBus.emit('tunnel_status', this.getStatus());
+          if (!settled) {
+            settled = true;
+            resolve(this.getStatus());
+          }
+        }, 2000);
+      };
+
+      const processLine = (raw) => {
+        const line = raw.trim();
+        if (!line) return;
+        eventBus.log('info', 'cloudflare_named', line);
+        if (/Registered tunnel connection/i.test(line)) {
+          slot.state = TUNNEL_STATES.ACTIVE;
+          eventBus.emit('tunnel_status', this.getStatus());
+          triggerValidation();
+        }
+      };
+
+      const makeStreamHandler = (name) => (buf) => {
+        lineBuffers[name] += buf.toString('utf8');
+        const parts = lineBuffers[name].split(/\r?\n/);
+        lineBuffers[name] = parts.pop() || '';
+        for (const l of parts) processLine(l);
+      };
+
+      proc.stdout.on('data', makeStreamHandler('stdout'));
+      proc.stderr.on('data', makeStreamHandler('stderr'));
+
+      proc.on('error', (err) => {
+        slot.inFlightAction = null;
+        slot.lastError = `cloudflared Named Tunnel error: ${err.message}`;
+        slot.state = TUNNEL_STATES.FAILED;
+        this.cfNamedProc = null;
+        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+          this.running = false;
+          this.publicUrl = null;
+        }
+        eventBus.emit('tunnel_status', this.getStatus());
+        if (!settled) {
+          settled = true;
+          reject(new Error(slot.lastError));
+        }
+      });
+
+      proc.on('close', (code) => {
+        if (lineBuffers.stdout) processLine(lineBuffers.stdout);
+        if (lineBuffers.stderr) processLine(lineBuffers.stderr);
+        eventBus.log('warn', 'cloudflare_named', `Named Tunnel exited with code ${code}`);
+        this.cfNamedProc = null;
+        slot.inFlightAction = null;
+        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+          this.running = false;
+          this.publicUrl = null;
+          slot.state = code === 0 ? TUNNEL_STATES.STOPPED : TUNNEL_STATES.FAILED;
+          if (code !== 0 && !slot.lastError) {
+            slot.lastError = `Named Tunnel exited unexpectedly (code ${code}).`;
+          }
+          eventBus.emit('tunnel_status', this.getStatus());
+        }
+        if (!settled) {
+          settled = true;
+          reject(new Error(slot.lastError || `Named Tunnel exited before becoming active (code ${code}).`));
+        }
+      });
+
+      setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          slot.inFlightAction = null;
+          slot.lastError = 'Timed out waiting for Cloudflare Named Tunnel connection registration.';
+          slot.state = TUNNEL_STATES.FAILED;
+          eventBus.emit('tunnel_status', this.getStatus());
+          resolve(this.getStatus());
+        }
+      }, 22000);
+    });
+  }
+
+  async stopCloudflareNamed() {
+    const slot = this.modeStates.cloudflare_named;
+    if (this.cfNamedProc) {
+      const pid = this.cfNamedProc.pid;
+      try { this.cfNamedProc.kill(); } catch {}
+      if (process.platform === 'win32' && pid) {
+        await execFilePromise('taskkill', ['/PID', String(Number(pid)), '/T', '/F'], 4000);
+      }
+      this.cfNamedProc = null;
+    }
+    this.cfNamedSessionStartedAt = null;
+    slot.inFlightAction = null;
+    slot.validation = null;
+    slot.wasStopped = true;
+    slot.state = TUNNEL_STATES.STOPPED;
+    if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+      this.running = false;
+      this.activeProvider = null;
+      this.publicUrl = null;
+    }
+    eventBus.emit('tunnel_status', this.getStatus());
+    return this.getStatus();
+  }
+
+  /* ================= OPTION C: CLOUDFLARE QUICK TUNNEL (TEMPORARY, NO LOGIN) ================= */
+  async startCloudflareQuick(port, authToken = '', requireAuth = true) {
+    const slot = this.modeStates.cloudflare_quick;
+    slot.lastError = null;
+    slot.wasStopped = false;
+    slot.validation = null;
+    slot.endpointUrl = null;
+
+    await this.stopCloudflareQuick();
+    await this.stopCloudflareNamed();
+
+    const cfPath = await this.resolveCloudflared();
+    if (!cfPath) {
+      slot.state = TUNNEL_STATES.NOT_INSTALLED;
+      slot.lastError = 'cloudflared.exe is not installed yet. Click "Install cloudflared" first.';
+      throw new Error(slot.lastError);
+    }
+
+    this.activeProvider = TUNNEL_MODES.CLOUDFLARE_QUICK;
     this.publicUrl = null;
     this.running = true;
+    this.cfQuickSessionStartedAt = new Date().toISOString();
+    slot.inFlightAction = 'activating';
+    slot.state = TUNNEL_STATES.ACTIVATING;
     eventBus.emit('tunnel_status', this.getStatus());
-    eventBus.log('info', 'cloudflare', `Starting Quick Tunnel -> http://127.0.0.1:${port}`);
+    eventBus.log('info', 'cloudflare_quick', `Starting Quick Tunnel -> http://127.0.0.1:${port}`);
 
     return new Promise((resolve, reject) => {
       let proc;
@@ -430,35 +1061,46 @@ class TunnelManager {
           { windowsHide: true }
         );
       } catch (err) {
-        this.cfState = 'failed';
+        slot.inFlightAction = null;
+        slot.lastError = `Failed to spawn cloudflared: ${err.message}`;
+        slot.state = TUNNEL_STATES.FAILED;
         this.running = false;
         this.publicUrl = null;
         eventBus.emit('tunnel_status', this.getStatus());
-        return reject(new Error(`Failed to spawn cloudflared: ${err.message}`));
+        return reject(new Error(slot.lastError));
       }
-      this.cfProc = proc;
+      this.cfQuickProc = proc;
       let resolved = false;
       const lineBuffers = { stdout: '', stderr: '' };
 
       const processLine = (raw) => {
         const line = raw.trim();
         if (!line) return;
-        eventBus.log('info', 'cloudflare', line);
+        eventBus.log('info', 'cloudflare_quick', line);
         const match = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
         if (match && !this.publicUrl) {
           this.publicUrl = match[0];
-          this.cfState = 'validating';
+          const mcpUrl = `${this.publicUrl}/mcp`;
+          slot.endpointUrl = mcpUrl;
+          slot.state = TUNNEL_STATES.ACTIVE;
+          eventBus.emit('tunnel_status', this.getStatus());
+
+          slot.inFlightAction = 'validating';
+          slot.state = TUNNEL_STATES.VALIDATING;
           eventBus.emit('tunnel_status', this.getStatus());
 
           setTimeout(async () => {
-            const mcpUrl = `${this.publicUrl}/mcp`;
-            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth);
-            if (check.healthOk && check.initializeOk && check.toolsListOk) {
-              this.cfState = 'connected';
-              eventBus.log('info', 'cloudflare', `Quick Tunnel validated: ${mcpUrl} (${check.toolsCount} tools)`);
+            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_QUICK);
+            slot.inFlightAction = null;
+            slot.validation = check;
+            if (isValidationPassed(check)) {
+              slot.state = TUNNEL_STATES.READY;
+              slot.lastError = null;
+              eventBus.log('info', 'cloudflare_quick', `Quick Tunnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
             } else {
-              this.cfState = 'warning';
-              eventBus.log('warn', 'cloudflare', `Quick Tunnel started but validation incomplete: ${check.error}`);
+              slot.state = TUNNEL_STATES.FAILED;
+              slot.lastError = `Quick Tunnel endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
+              eventBus.log('error', 'cloudflare_quick', slot.lastError);
             }
             eventBus.emit('tunnel_status', this.getStatus());
             if (!resolved) {
@@ -480,61 +1122,75 @@ class TunnelManager {
       proc.stderr.on('data', makeStreamHandler('stderr'));
 
       proc.on('error', (err) => {
-        eventBus.log('error', 'cloudflare', `cloudflared process error: ${err.message}`);
-        this.cfProc = null;
-        if (this.activeProvider === 'cloudflare') {
+        eventBus.log('error', 'cloudflare_quick', `cloudflared process error: ${err.message}`);
+        this.cfQuickProc = null;
+        slot.inFlightAction = null;
+        slot.lastError = `cloudflared error: ${err.message}`;
+        slot.state = TUNNEL_STATES.FAILED;
+        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK) {
           this.running = false;
           this.publicUrl = null;
-          this.cfState = 'failed';
           eventBus.emit('tunnel_status', this.getStatus());
         }
         if (!resolved) {
           resolved = true;
-          reject(new Error(`cloudflared error: ${err.message}`));
+          reject(new Error(slot.lastError));
         }
       });
 
       proc.on('close', (code) => {
         if (lineBuffers.stdout) processLine(lineBuffers.stdout);
         if (lineBuffers.stderr) processLine(lineBuffers.stderr);
-        eventBus.log('warn', 'cloudflare', `cloudflared exited with code ${code}`);
-        this.cfProc = null;
-        if (this.activeProvider === 'cloudflare') {
+        eventBus.log('warn', 'cloudflare_quick', `cloudflared Quick Tunnel exited with code ${code}`);
+        this.cfQuickProc = null;
+        slot.inFlightAction = null;
+        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK) {
           this.running = false;
           this.publicUrl = null;
-          this.cfState = code === 0 ? 'stopped' : 'failed';
+          slot.state = code === 0 ? TUNNEL_STATES.STOPPED : TUNNEL_STATES.FAILED;
+          if (code !== 0 && !slot.lastError) {
+            slot.lastError = `cloudflared exited before generating a URL (code ${code}).`;
+          }
           eventBus.emit('tunnel_status', this.getStatus());
         }
         if (!resolved) {
           resolved = true;
-          reject(new Error(`cloudflared exited before generating a URL (code ${code}).`));
+          reject(new Error(slot.lastError || `cloudflared exited before generating a URL (code ${code}).`));
         }
       });
 
       setTimeout(() => {
         if (!resolved) {
           resolved = true;
-          this.cfState = this.publicUrl ? 'warning' : 'failed';
+          slot.inFlightAction = null;
+          slot.lastError = this.publicUrl
+            ? 'Quick Tunnel URL captured, but MCP validation timed out.'
+            : 'Timed out waiting for trycloudflare.com URL.';
+          slot.state = TUNNEL_STATES.FAILED;
           eventBus.emit('tunnel_status', this.getStatus());
           resolve(this.getStatus());
         }
-      }, 18000);
+      }, 20000);
     });
   }
 
-  async stopCloudflare() {
-    if (this.cfProc) {
-      const pid = this.cfProc.pid;
-      try {
-        this.cfProc.kill();
-      } catch {}
+  async stopCloudflareQuick() {
+    const slot = this.modeStates.cloudflare_quick;
+    if (this.cfQuickProc) {
+      const pid = this.cfQuickProc.pid;
+      try { this.cfQuickProc.kill(); } catch {}
       if (process.platform === 'win32' && pid) {
-        await execPromise(`taskkill /PID ${Number(pid)} /T /F`, 4000);
+        await execFilePromise('taskkill', ['/PID', String(Number(pid)), '/T', '/F'], 4000);
       }
-      this.cfProc = null;
+      this.cfQuickProc = null;
     }
-    this.cfState = 'stopped';
-    if (this.activeProvider === 'cloudflare') {
+    this.cfQuickSessionStartedAt = null;
+    slot.inFlightAction = null;
+    slot.validation = null;
+    slot.endpointUrl = null;
+    slot.wasStopped = true;
+    slot.state = TUNNEL_STATES.STOPPED;
+    if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK) {
       this.running = false;
       this.activeProvider = null;
       this.publicUrl = null;
@@ -543,16 +1199,122 @@ class TunnelManager {
     return this.getStatus();
   }
 
-  async stop(provider = null) {
-    if (provider === 'cloudflare') return this.stopCloudflare();
-    if (provider === 'tailscale') return this.stopTailscaleFunnel();
-    if (this.activeProvider === 'cloudflare') return this.stopCloudflare();
-    return this.stopTailscaleFunnel();
+  // Backward-compatible alias for clean shutdown
+  async stopCloudflare() {
+    await this.stopCloudflareQuick();
+    return this.stopCloudflareNamed();
   }
 
-  async checkPrereqs() {
+  /* ================= ENDPOINT VALIDATION & LIFECYCLE ================= */
+  async testMcpEndpoint(mcpUrl, authToken, requireAuth = true, providerHint = null) {
+    const cleanMcp = String(mcpUrl || '').trim();
+    const healthUrl = cleanMcp.replace(/\/mcp\/?$/i, '/health');
+    const authHeaders = requireAuth && authToken ? { Authorization: `Bearer ${authToken}` } : {};
+    const report = {
+      url: cleanMcp,
+      ts: new Date().toISOString(),
+      healthOk: false,
+      initializeOk: false,
+      toolsListOk: false,
+      toolsCount: 0,
+      ok: false,
+      sseNote:
+        providerHint === TUNNEL_MODES.CLOUDFLARE_QUICK
+          ? 'Cloudflare Quick Tunnel uses JSON-RPC POST mode (SSE streams are not supported).'
+          : null,
+      error: null,
+    };
+
+    try {
+      const h = await httpRequestJson(healthUrl, 'GET', null, {}, 8000);
+      report.healthOk = h.status === 200 && !!h.json?.ok;
+
+      const initRes = await httpRequestJson(
+        cleanMcp,
+        'POST',
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.4.0' } },
+        },
+        authHeaders,
+        10000
+      );
+      report.initializeOk = initRes.status === 200 && !!initRes.json?.result?.serverInfo;
+
+      const listRes = await httpRequestJson(
+        cleanMcp,
+        'POST',
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        authHeaders,
+        10000
+      );
+      if (listRes.status === 200 && Array.isArray(listRes.json?.result?.tools)) {
+        report.toolsListOk = true;
+        report.toolsCount = listRes.json.result.tools.length;
+      }
+      report.ok = isValidationPassed(report);
+      if (!report.ok) {
+        report.error = `health=${report.healthOk} init=${report.initializeOk} tools=${report.toolsListOk}`;
+      }
+    } catch (err) {
+      report.error = err.message;
+    }
+
+    const slot = providerHint ? this.getModeState(providerHint) : null;
+    if (slot) {
+      slot.validation = report;
+      if (report.ok && slot.endpointUrl) {
+        slot.state = TUNNEL_STATES.READY;
+        slot.lastError = null;
+      } else if (!report.ok && slot.endpointUrl) {
+        slot.state = TUNNEL_STATES.FAILED;
+        slot.lastError = report.error;
+      }
+      eventBus.emit('tunnel_status', this.getStatus());
+    }
+    return report;
+  }
+
+  async stop(provider = null) {
+    if (provider === TUNNEL_MODES.CLOUDFLARE_QUICK || provider === 'cloudflare') {
+      return this.stopCloudflareQuick();
+    }
+    if (provider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+      return this.stopCloudflareNamed();
+    }
+    if (provider === TUNNEL_MODES.TAILSCALE) {
+      return this.stopTailscaleFunnel();
+    }
+    await this.stopCloudflareQuick();
+    await this.stopCloudflareNamed();
+    if (this.activeProvider === TUNNEL_MODES.TAILSCALE) {
+      return this.stopTailscaleFunnel();
+    }
+    return this.getStatus();
+  }
+
+  async cancelOnboarding(mode = null) {
+    const slot = mode ? this.getModeState(mode) : null;
+    if (slot) {
+      slot.inFlightAction = null;
+      if (slot.state !== TUNNEL_STATES.READY) {
+        if (mode === TUNNEL_MODES.CLOUDFLARE_QUICK) await this.stopCloudflareQuick();
+        if (mode === TUNNEL_MODES.CLOUDFLARE_NAMED) await this.stopCloudflareNamed();
+        if (mode === TUNNEL_MODES.TAILSCALE && this.activeProvider === TUNNEL_MODES.TAILSCALE) {
+          await this.stopTailscaleFunnel();
+        }
+      }
+    }
+    eventBus.emit('tunnel_status', this.getStatus());
+    return this.getStatus();
+  }
+
+  async checkPrereqs(savedNamedCfg = {}) {
     const ts = await this.getTailscaleInfo();
     const cf = await this.getCloudflareInfo();
+    const named = await this.getCloudflareNamedInfo(savedNamedCfg);
     return [
       {
         id: 'core_runtime',
@@ -570,17 +1332,24 @@ class TunnelManager {
       },
       {
         id: 'tailscale',
-        name: 'Tailscale Funnel (Primary · Persistent)',
-        status: ts.installed ? (ts.loggedIn ? 'ready' : 'signin') : 'missing',
-        version: ts.installed ? (ts.loggedIn ? `Connected (${ts.dnsName})` : 'Sign in required') : 'Not installed',
-        note: 'Recommended for daily use — permanent HTTPS URL across restarts.',
+        name: 'Option A — Tailscale Funnel (Permanent HTTPS)',
+        status: ts.state === TUNNEL_STATES.READY ? 'ready' : ts.installed ? 'signin' : 'missing',
+        version: `${ts.state}${ts.dnsName ? ` (${ts.dnsName})` : ''}`,
+        note: 'Independent permanent HTTPS tunnel via Tailnet.',
       },
       {
-        id: 'cloudflared',
-        name: 'Cloudflare Quick Tunnel (Secondary · Temporary)',
-        status: cf.installed ? 'ready' : 'missing',
-        version: cf.version,
-        note: 'Experimental / JSON-only mode. Generates a new temporary URL per session.',
+        id: 'cloudflare_named',
+        name: 'Option B — Cloudflare Named Tunnel (Permanent HTTPS)',
+        status: named.state === TUNNEL_STATES.READY ? 'ready' : named.installed ? 'signin' : 'missing',
+        version: `${named.state}${named.hostname ? ` (${named.hostname})` : ''}`,
+        note: 'Independent permanent HTTPS tunnel using your Cloudflare domain.',
+      },
+      {
+        id: 'cloudflare_quick',
+        name: 'Option C — Cloudflare Quick Tunnel (Temporary HTTPS)',
+        status: cf.quickState === TUNNEL_STATES.READY ? 'ready' : cf.installed ? 'signin' : 'missing',
+        version: `${cf.quickState} (${cf.version})`,
+        note: 'Account-less temporary HTTPS URL per session (JSON-only).',
       },
     ];
   }

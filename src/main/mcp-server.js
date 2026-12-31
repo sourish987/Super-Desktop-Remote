@@ -158,7 +158,7 @@ class McpHttpServer {
           },
           serverInfo: {
             name: 'super-desktop-remote',
-            version: '1.3.0',
+            version: '1.4.0',
           },
         },
       };
@@ -230,7 +230,7 @@ class McpHttpServer {
           this.sendJson(req, res, 200, {
             ok: true,
             name: 'Super-Desktop-Remote',
-            version: '1.3.0',
+            version: '1.4.0',
             transport: 'streamable-http-json',
           }, liveCfg);
           return;

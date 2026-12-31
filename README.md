@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/Download-v1.3.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.3.0" /></a>
+  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/Download-v1.4.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.4.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-1e293b?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-2563eb?style=for-the-badge" alt="MCP Streamable HTTP" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
@@ -29,12 +29,13 @@
 
 Unlike cloud-relay MCP connectors that cap monthly tool calls, everything executes locally on your Windows PC inside a single packaged Electron app.
 
-| Feature | Super-Desktop-Remote v1.3.0 |
+| Feature | Super-Desktop-Remote v1.4.0 |
 | :--- | :--- |
 | Monthly app-level tool-call quota | **None** |
 | Local Windows MCP Engine | Yes (embedded Node.js + Streamable HTTP) |
-| Remote Tunnel Options | **Tailscale Funnel** (Primary/Persistent) + **Cloudflare Quick Tunnel** (Temporary/Experimental) |
-| Visual Desktop Dashboard | Yes (Live Tool-Call Inspector, Logs, Guided Setup Wizard, Custom App Icon) |
+| Remote Tunnel Options | **3 Independent Modes:** Tailscale Funnel (Permanent), Cloudflare Named Tunnel (Permanent), Cloudflare Quick Tunnel (Temporary, No Login) |
+| Guided Setup Wizard | **Mandatory 3-Mode Initial Selection** (no preselection, no skip, backend state-machine gated `READY`) |
+| Visual Desktop Dashboard | Yes (3-Mode Tunnel Controls, Live Tool-Call Inspector, Logs, Custom App Icon) |
 | Local Permission Toggles | **20 individual toggles** (25 total tools; `shell_run` & `proc_start` default **OFF**) |
 | Folder Sandbox | Yes (`Allowed Roots` with canonical symlink/junction resolution) |
 | Live Screen Capture | Yes (returns compressed JPEG image blocks in chat) |
@@ -45,7 +46,7 @@ Unlike cloud-relay MCP connectors that cap monthly tool calls, everything execut
 ## Two-Layer Security Model
 
 1. **Layer 1 — AI Client Permission:** Control which MCP tools your AI client (ChatGPT, Gemini, Claude, Cursor, VS Code) is allowed to call.
-2. **Layer 2 — Local Application Permission Gate:** Super-Desktop-Remote enforces its own 19 system-level toggles, folder sandbox (`Allowed Roots`), and PowerShell command blocklist on your Windows PC. Disabled tools are omitted from `tools/list` and blocked immediately on `tools/call`.
+2. **Layer 2 — Local Application Permission Gate:** Super-Desktop-Remote enforces its own 20 system-level toggles, folder sandbox (`Allowed Roots`), and PowerShell command blocklist on your Windows PC. Disabled tools are omitted from `tools/list` and blocked immediately on `tools/call`.
 
 ## Architecture
 
@@ -53,13 +54,14 @@ Unlike cloud-relay MCP connectors that cap monthly tool calls, everything execut
 AI Client (ChatGPT / Gemini / Claude / Cursor / VS Code)
         │
         ▼  HTTPS (MCP Streamable HTTP · Authorization: Bearer <token>)
-┌───────────────────────────────┐
-│   Dual Tunnel Manager         │
-│   ├── Tailscale Funnel        │  (Primary / Persistent)
-│   └── Cloudflare Quick Tunnel │  (Secondary / Temporary, JSON-only)
-└───────────────┬───────────────┘
-                ▼  Localhost (127.0.0.1:8787/mcp)
-Super-Desktop-Remote v1.3.0 (Windows Desktop App)
+┌───────────────────────────────────────────────┐
+│   3-Mode Tunnel Manager + State Machine       │
+│   ├── Option A: Tailscale Funnel (Permanent)  │
+│   ├── Option B: Cloudflare Named (Permanent)  │
+│   └── Option C: Cloudflare Quick (Temporary)  │
+└───────────────────────┬───────────────────────┘
+                        ▼  Localhost (127.0.0.1:8787/mcp)
+Super-Desktop-Remote v1.4.0 (Windows Desktop App)
   ├── Hardened Auth Gate (fail-closed crypto.timingSafeEqual, no query tokens)
   ├── Permission Gate & Folder Sandbox (20 toggles / canonical Allowed Roots)
   ├── Execution Engine (FS, PowerShell, Processes, Screen Capture, Clipboard, Telemetry)
@@ -67,19 +69,22 @@ Super-Desktop-Remote v1.3.0 (Windows Desktop App)
   │     ├── Crash Recovery (PENDING/RUNNING -> INTERRUPTED on restart)
   │     ├── Redaction (secrets, tokens, clipboard & screenshots excluded)
   │     ├── CSV / Markdown / Recovery Brief Exports
-  │     └── 7 Read-Only Recovery MCP Tools
-  └── Desktop Dashboard (Connect, Live Calls, History & Recovery, Permissions, Logs)
+  │     └── 6 Read-Only Recovery MCP Tools + 1 Lineage Write Tool
+  └── Desktop Dashboard (3-Mode Connect, Live Calls, History & Recovery, Permissions, Logs)
 ```
 
-## Dual Tunnel Setup (v1.1+)
+## Three-Mode Tunnel Onboarding & State Machine (v1.4.0+)
 
-| Property | Option A — Tailscale Funnel | Option B — Cloudflare Quick Tunnel |
-| :--- | :--- | :--- |
-| Role | **Primary (Default)** | Secondary / Fallback |
-| Connection type | Persistent HTTPS | Temporary (`*.trycloudflare.com`) |
-| Account required | Free Tailscale account once | No account required (`cloudflared.exe`) |
-| URL stability | Permanent across restarts | Changes on restart |
-| SSE streams | Supported | Not supported (JSON-only mode) |
+On first launch, the Setup Wizard presents **three mutually exclusive tunnel options** with **no preselection** and **no skip**:
+
+| Property | Option A — Tailscale Funnel | Option B — Cloudflare Named Tunnel | Option C — Cloudflare Quick Tunnel |
+| :--- | :--- | :--- | :--- |
+| HTTPS Endpoint | **Permanent** (`*.ts.net/mcp`) | **Permanent** (`https://<hostname>/mcp`) | **Temporary** (`*.trycloudflare.com/mcp`) |
+| Account Login | Free Tailscale account | Cloudflare account + domain | **None required** |
+| Independence | Works without Cloudflare | Works without Tailscale | Works without Tailscale or Cloudflare login |
+| SSE Streams | Supported | Supported | Not supported (JSON-only mode) |
+
+**Strict Backend State Machine:** Every mode tracks real backend states (`NOT_INSTALLED`, `INSTALLED`, `AUTHENTICATION_REQUIRED`, `AUTHENTICATING`, `AUTHENTICATED`, `CONNECTING`, `CONNECTED`, `ACTIVATING`, `ACTIVE`, `VALIDATING`, `READY`, `FAILED`, `STOPPED`). Green `READY` status and `Finish & Open Dashboard` are enabled **only** after full end-to-end MCP validation (`/health` + `initialize` + `tools/list`) succeeds. PowerShell helper launchers use UTF-16LE Base64 `-EncodedCommand` to prevent Windows quote/parentheses parsing failures.
 
 When Cloudflare Quick Tunnel generates a new URL that differs from the previous session, the app displays a **New MCP Connector Required** alert banner with one-click copy, endpoint validation (`/health`, `initialize`, `tools/list`), and separate **ChatGPT** and **Gemini** setup guide tabs.
 
@@ -96,7 +101,7 @@ Every tool execution is recorded in a local SQLite database (`%APPDATA%\super-de
 
 ## Client Authentication Compatibility Matrix
 
-| Client / Integration | Auth Mode | Status with v1.3.0 |
+| Client / Integration | Auth Mode | Status with v1.4.0 |
 | :--- | :--- | :--- |
 | Local / Direct Streamable HTTP (Bearer header) | `Authorization: Bearer <token>` | **Supported** |
 | Codex Streamable HTTP / Cursor / VS Code | `Authorization: Bearer <token>` | **Supported** |
@@ -124,16 +129,16 @@ Authentication uses a **fail-closed** `crypto.timingSafeEqual` check against the
 
 ## Download, Integrity Verification & Windows SmartScreen
 
-- **Official Download:** [GitHub Release v1.3.0](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.3.0)
-- **Installer Filename:** `Super-Desktop-Remote-Setup-1.3.0.exe`
-- **File Size:** `95,092,809` bytes (~90.7 MB)
+- **Official Download:** [GitHub Release v1.4.0](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.4.0)
+- **Installer Filename:** `Super-Desktop-Remote-Setup-1.4.0.exe`
+- **File Size:** `95,102,150` bytes (~90.7 MB)
 - **SHA-256 Checksum:**
   ```text
-  8D1CDA53C69996F879FE342EFDD7CFD4AAF53AF7F06BDA5EBFE7B5ABFCF9CD44
+  52650FDA120AE25CE67D781128C6C218A2B6E151AA25F80C62885B80340C77F6
   ```
 - **Verify on Windows (PowerShell):**
   ```powershell
-  Get-FileHash -Algorithm SHA256 .\Super-Desktop-Remote-Setup-1.3.0.exe
+  Get-FileHash -Algorithm SHA256 .\Super-Desktop-Remote-Setup-1.4.0.exe
   ```
 - **Windows SmartScreen Notice & Code-Signing Status:** Current builds skip code signing (`signExecutable: false`) while still embedding the custom application icon (`assets/icon.ico`) and executable metadata, so Windows SmartScreen may display an *Unknown publisher* warning. Note that a SHA-256 checksum verifies **file integrity** (it matches the official release binary), not that a file is independently audited as malware-free. Always review the source or verify the download origin.
 
@@ -146,7 +151,7 @@ npm install
 npm run build
 ```
 
-The NSIS installer is generated under `dist/Super-Desktop-Remote-Setup-1.2.0.exe`.
+The NSIS installer is generated under `dist/Super-Desktop-Remote-Setup-1.4.0.exe`.
 
 ## Security
 

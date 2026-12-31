@@ -48,8 +48,16 @@ class ConfigStore {
       allowedRoots: [defaultRoot],
       autoStartServer: true,
       setupComplete: false,
-      preferredProvider: 'tailscale',
+      preferredProvider: null,
+      onboardingMode: null,
       permanentMcpUrl: '',
+      cloudflareNamed: {
+        tunnelName: '',
+        tunnelId: '',
+        hostname: '',
+        configPath: '',
+        mcpUrl: '',
+      },
       lastCloudflareUrl: '',
       cloudflareHistory: [],
       screenshotMaxWidth: 1280,
@@ -75,6 +83,10 @@ class ConfigStore {
         return {
           ...defaults,
           ...raw,
+          cloudflareNamed: {
+            ...defaults.cloudflareNamed,
+            ...(raw.cloudflareNamed || {}),
+          },
           permissions: {
             ...defaults.permissions,
             ...(raw.permissions || {}),
@@ -104,6 +116,9 @@ class ConfigStore {
     const merged = {
       ...this.config,
       ...patch,
+      cloudflareNamed: patch.cloudflareNamed
+        ? { ...(this.config.cloudflareNamed || {}), ...patch.cloudflareNamed }
+        : this.config.cloudflareNamed,
       permissions: {
         ...this.config.permissions,
         ...(patch.permissions || {}),

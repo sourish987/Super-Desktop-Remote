@@ -1,10 +1,11 @@
 const state = {
-  version: '1.3.0',
+  version: '1.4.0',
   config: null,
   server: null,
   tunnel: null,
   tailscale: null,
   cloudflare: null,
+  cloudflareNamed: null,
   historyOverview: null,
   historyRuns: [],
   historyCalls: [],
@@ -13,9 +14,42 @@ const state = {
   toolCalls: [],
   prereqs: [],
   selectedProvider: 'tailscale',
-  wizardStep: 1,
+  wizardSelectedMode: null, // ALWAYS null initially on Screen 1 (no preselection)
+  wizardScreen: 'select',   // 'select' | 'flow'
   wizardPoll: null,
 };
+
+function getStateMeta(st) {
+  switch (st) {
+    case 'READY':
+      return { label: 'READY (Validated)', pill: 'online', box: 'ok', icon: '✓', isReady: true };
+    case 'FAILED':
+      return { label: 'FAILED', pill: 'danger', box: 'err', icon: '✕', isReady: false };
+    case 'NOT_INSTALLED':
+      return { label: 'NOT INSTALLED', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+    case 'INSTALLED':
+      return { label: 'INSTALLED (Not Active)', pill: 'offline', box: 'warn', icon: '…', isReady: false };
+    case 'AUTHENTICATION_REQUIRED':
+      return { label: 'AUTH REQUIRED', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+    case 'AUTHENTICATING':
+      return { label: 'AUTHENTICATING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+    case 'AUTHENTICATED':
+      return { label: 'AUTHENTICATED (Not Connected)', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+    case 'CONNECTING':
+      return { label: 'CONNECTING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+    case 'CONNECTED':
+      return { label: 'CONNECTED (Tunnel Inactive)', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+    case 'ACTIVATING':
+      return { label: 'ACTIVATING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+    case 'ACTIVE':
+      return { label: 'ACTIVE (Unvalidated)', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+    case 'VALIDATING':
+      return { label: 'VALIDATING MCP...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+    case 'STOPPED':
+    default:
+      return { label: 'STOPPED', pill: 'offline', box: 'warn', icon: '•', isReady: false };
+  }
+}
 
 const PERM_LABELS = {
   fs_list: ['List Directories', 'Browse folders inside Allowed Roots'],
@@ -70,11 +104,15 @@ function toast(msg = 'Copied!') {
 }
 
 function selectProviderCard(provider) {
-  state.selectedProvider = provider === 'cloudflare' ? 'cloudflare' : 'tailscale';
-  $('card-provider-tailscale').classList.toggle('active', state.selectedProvider === 'tailscale');
-  $('card-provider-cloudflare').classList.toggle('active', state.selectedProvider === 'cloudflare');
-  $('panel-tailscale').classList.toggle('hidden', state.selectedProvider !== 'tailscale');
-  $('panel-cloudflare').classList.toggle('hidden', state.selectedProvider !== 'cloudflare');
+  const valid = ['tailscale', 'cloudflare_named', 'cloudflare_quick'];
+  const normalized = provider === 'cloudflare' ? 'cloudflare_quick' : provider;
+  state.selectedProvider = valid.includes(normalized) ? normalized : 'tailscale';
+  valid.forEach((p) => {
+    const card = $(`card-provider-${p}`);
+    const panel = $(`panel-${p}`);
+    if (card) card.classList.toggle('active', state.selectedProvider === p);
+    if (panel) panel.classList.toggle('hidden', state.selectedProvider !== p);
+  });
   renderStatus();
 }
 
@@ -87,10 +125,11 @@ function selectGuideTab(guide) {
   $('guide-gemini').classList.toggle('active', target === 'gemini');
 }
 
-function renderValidation(report) {
-  const h = $('val-health');
-  const i = $('val-init');
-  const t = $('val-tools');
+function renderValidation(report, prefix = 'val') {
+  const h = $(`${prefix}-health`);
+  const i = $(`${prefix}-init`);
+  const t = $(`${prefix}-tools`);
+  if (!h || !i || !t) return;
   if (!report) {
     h.className = 'val-chip';
     h.textContent = '/health: —';
@@ -110,7 +149,7 @@ function renderValidation(report) {
 
 function renderCloudflareHistory() {
   const wrap = $('cf-history-list');
-  const activeCf = state.tunnel?.provider === 'cloudflare' && state.tunnel?.running ? state.tunnel.mcpUrl : null;
+  const activeCf = state.tunnel?.provider === 'cloudflare_quick' && state.tunnel?.running ? state.tunnel.mcpUrl : null;
   const hist = (state.config?.cloudflareHistory || []).filter((u) => u && u !== activeCf);
   if (!hist.length) {
     wrap.innerHTML = '<div class="subtitle">No previous Quick Tunnel URLs recorded yet.</div>';
@@ -135,20 +174,42 @@ function renderStatus() {
   $('btn-toggle-server').className = `btn ${srvOn ? 'danger' : 'primary'}`;
 
   const tunnel = state.tunnel || {};
-  const isCfActive = tunnel.provider === 'cloudflare' && tunnel.running;
-  const isTsActive = (tunnel.provider === 'tailscale' && tunnel.running) || !!state.tailscale?.funnelActive;
+  const modes = tunnel.modes || {};
+  const tsState = state.tailscale?.state || modes.tailscale?.state || 'NOT_INSTALLED';
+  const cfnState = state.cloudflareNamed?.state || modes.cloudflare_named?.state || 'NOT_INSTALLED';
+  const cfqState = state.cloudflare?.quickState || modes.cloudflare_quick?.state || 'NOT_INSTALLED';
 
-  // Sidebar + header active provider pill
-  if (isCfActive) {
-    $('dot-tunnel').className = `dot ${tunnel.cfState === 'connected' ? 'online' : 'warn'}`;
-    $('txt-tunnel-side').textContent = 'Cloudflare Temp Live';
-    $('active-provider-pill').className = `pill ${tunnel.cfState === 'connected' ? 'online' : 'missing'}`;
-    $('active-provider-pill').textContent = 'Active: Cloudflare (Temp)';
-  } else if (isTsActive) {
-    $('dot-tunnel').className = 'dot online';
-    $('txt-tunnel-side').textContent = 'Tailscale Funnel Live';
-    $('active-provider-pill').className = 'pill online';
-    $('active-provider-pill').textContent = 'Active: Tailscale (Permanent)';
+  const tsMeta = getStateMeta(tsState);
+  const cfnMeta = getStateMeta(cfnState);
+  const cfqMeta = getStateMeta(cfqState);
+
+  if ($('card-pill-tailscale')) {
+    $('card-pill-tailscale').className = `pill ${tsMeta.pill}`;
+    $('card-pill-tailscale').textContent = tsMeta.label;
+  }
+  if ($('card-pill-cloudflare_named')) {
+    $('card-pill-cloudflare_named').className = `pill ${cfnMeta.pill}`;
+    $('card-pill-cloudflare_named').textContent = cfnMeta.label;
+  }
+  if ($('card-pill-cloudflare_quick')) {
+    $('card-pill-cloudflare_quick').className = `pill ${cfqMeta.pill}`;
+    $('card-pill-cloudflare_quick').textContent = cfqMeta.label;
+  }
+
+  // Sidebar + active provider pill (GREEN ONLY WHEN STATE === READY)
+  const activeProv = tunnel.provider;
+  const activeState = tunnel.state || 'STOPPED';
+  const activeMeta = getStateMeta(activeState);
+  if (activeProv && tunnel.running) {
+    $('dot-tunnel').className = `dot ${activeMeta.isReady ? 'online' : 'warn'}`;
+    const provNames = {
+      tailscale: 'Tailscale Funnel',
+      cloudflare_named: 'Cloudflare Named',
+      cloudflare_quick: 'Cloudflare Quick',
+    };
+    $('txt-tunnel-side').textContent = `${provNames[activeProv] || activeProv} (${activeState})`;
+    $('active-provider-pill').className = `pill ${activeMeta.pill}`;
+    $('active-provider-pill').textContent = `${provNames[activeProv] || activeProv}: ${activeMeta.label}`;
   } else {
     $('dot-tunnel').className = 'dot offline';
     $('txt-tunnel-side').textContent = 'Remote Tunnel Offline';
@@ -156,45 +217,66 @@ function renderStatus() {
     $('active-provider-pill').textContent = 'No Active Tunnel';
   }
 
-  // Tailscale panel
+  // Option A: Tailscale panel
+  const isTsRunning = activeProv === 'tailscale' && tunnel.running;
   const pubMcp =
-    (tunnel.provider === 'tailscale' ? tunnel.mcpUrl : null) ||
+    (activeProv === 'tailscale' ? tunnel.mcpUrl : null) ||
     state.tailscale?.mcpUrl ||
     state.config?.permanentMcpUrl ||
     '';
-  const tsLabel = isTsActive && pubMcp ? 'Permanent URL Live' : pubMcp ? 'Saved (Offline)' : 'Not Activated';
-  $('tunnel-pill').className = `pill ${isTsActive && pubMcp ? 'online' : 'offline'}`;
-  $('tunnel-pill').textContent = tsLabel;
-  $('btn-ts-funnel').textContent = isTsActive ? 'Disable Funnel' : 'Activate Permanent URL';
+  $('tunnel-pill').className = `pill ${tsMeta.pill}`;
+  $('tunnel-pill').textContent = tsMeta.label;
+  $('btn-ts-funnel').textContent = isTsRunning || state.tailscale?.funnelActive ? 'Disable Funnel' : 'Activate Funnel';
   $('input-public-url').value = pubMcp;
+  if ($('ts-error-msg')) $('ts-error-msg').textContent = state.tailscale?.lastError || modes.tailscale?.lastError || '';
 
-  // Cloudflare panel
+  // Option B: Cloudflare Named panel
+  const isCfnRunning = activeProv === 'cloudflare_named' && tunnel.running;
+  const namedCfg = state.config?.cloudflareNamed || {};
+  const cfnUrl = state.cloudflareNamed?.mcpUrl || namedCfg.mcpUrl || '';
+  if ($('cfn-state-pill')) {
+    $('cfn-state-pill').className = `pill ${cfnMeta.pill}`;
+    $('cfn-state-pill').textContent = cfnMeta.label;
+  }
+  if ($('cfn-info-text')) {
+    const cfn = state.cloudflareNamed || {};
+    $('cfn-info-text').textContent = !cfn.installed
+      ? 'cloudflared is not installed yet. Click "Install cloudflared" first.'
+      : !cfn.authenticated
+        ? 'Binary installed, but Cloudflare account authentication is required. Click "Cloudflare Login".'
+        : !cfn.tunnelConfigured
+          ? 'Cloudflare account authenticated. Enter Tunnel Name & Hostname below and click "Save & Route DNS".'
+          : `Configured: ${cfn.tunnelName} -> https://${cfn.hostname}/mcp (${cfnMeta.label})`;
+  }
+  if ($('input-cfn-name') && !$('input-cfn-name').value && namedCfg.tunnelName) {
+    $('input-cfn-name').value = namedCfg.tunnelName;
+  }
+  if ($('input-cfn-host') && !$('input-cfn-host').value && namedCfg.hostname) {
+    $('input-cfn-host').value = namedCfg.hostname;
+  }
+  if ($('input-cfn-url')) $('input-cfn-url').value = cfnUrl;
+  if ($('btn-cfn-start')) $('btn-cfn-start').classList.toggle('hidden', isCfnRunning);
+  if ($('btn-cfn-stop')) $('btn-cfn-stop').classList.toggle('hidden', !isCfnRunning);
+  if ($('cfn-error-msg')) $('cfn-error-msg').textContent = state.cloudflareNamed?.lastError || modes.cloudflare_named?.lastError || '';
+
+  // Option C: Cloudflare Quick panel
+  const isCfqRunning = activeProv === 'cloudflare_quick' && tunnel.running;
   const cfInstalled = !!state.cloudflare?.installed;
-  $('cf-install-pill').className = `pill ${cfInstalled ? 'online' : 'missing'}`;
-  $('cf-install-pill').textContent = cfInstalled ? 'INSTALLED' : 'NOT INSTALLED';
+  $('cf-install-pill').className = `pill ${cfInstalled ? 'offline' : 'missing'}`;
+  $('cf-install-pill').textContent = cfInstalled ? 'BINARY INSTALLED' : 'NOT INSTALLED';
   $('cf-install-info').textContent = cfInstalled
-    ? `Ready: ${state.cloudflare.version} (${state.cloudflare.path})`
-    : 'Click "Install cloudflared" to download the official Windows binary into app data.';
+    ? `Binary ready (${state.cloudflare.version}) — click Start Quick Tunnel to activate & validate.`
+    : 'Click "Install cloudflared" to download the official SHA-256 verified binary.';
   $('btn-cf-install').textContent = cfInstalled ? 'Reinstall cloudflared' : 'Install cloudflared';
 
-  const cfState = tunnel.provider === 'cloudflare' ? tunnel.cfState || 'stopped' : 'stopped';
-  const cfStateMap = {
-    stopped: ['offline', 'Stopped'],
-    starting: ['missing', 'Starting...'],
-    validating: ['missing', 'Validating...'],
-    connected: ['online', 'Live (Validated)'],
-    warning: ['missing', 'Live (Check Warning)'],
-    failed: ['missing', 'Failed'],
-  };
-  const [cfPillCls, cfPillTxt] = cfStateMap[cfState] || ['offline', 'Stopped'];
-  $('cf-state-pill').className = `pill ${cfPillCls}`;
-  $('cf-state-pill').textContent = cfPillTxt;
-  $('btn-cf-start').classList.toggle('hidden', isCfActive);
-  $('btn-cf-stop').classList.toggle('hidden', !isCfActive);
+  $('cf-state-pill').className = `pill ${cfqMeta.pill}`;
+  $('cf-state-pill').textContent = cfqMeta.label;
+  $('btn-cf-start').classList.toggle('hidden', isCfqRunning);
+  $('btn-cf-stop').classList.toggle('hidden', !isCfqRunning);
 
-  const cfMcpUrl = isCfActive ? tunnel.mcpUrl || '' : '';
+  const cfMcpUrl = isCfqRunning ? tunnel.mcpUrl || '' : '';
   $('input-cf-url').value = cfMcpUrl;
-  renderValidation(tunnel.lastValidation);
+  renderValidation(modes.cloudflare_quick?.validation || (activeProv === 'cloudflare_quick' ? tunnel.lastValidation : null), 'val');
   renderCloudflareHistory();
 
   // Common URLs & Snippets
@@ -202,9 +284,10 @@ function renderStatus() {
   $('input-token').value = state.config?.authToken || '';
 
   const activeUrl =
-    (state.selectedProvider === 'cloudflare' && cfMcpUrl) ||
-    pubMcp ||
-    cfMcpUrl ||
+    (state.selectedProvider === 'cloudflare_quick' && cfMcpUrl) ||
+    (state.selectedProvider === 'cloudflare_named' && cfnUrl) ||
+    (state.selectedProvider === 'tailscale' && pubMcp) ||
+    tunnel.mcpUrl ||
     state.server?.localUrl ||
     'http://127.0.0.1:8787/mcp';
   const tok = state.config?.authToken || '';
@@ -352,86 +435,216 @@ function renderPrereqs() {
 }
 
 /* ---------- ENDPOINT TEST HELPER ---------- */
-async function runEndpointTest(url) {
+async function runEndpointTest(url, provider = null) {
   try {
     toast('Testing MCP endpoint...');
-    const report = await window.sdr.testEndpoint(url || undefined);
-    if (state.tunnel) state.tunnel.lastValidation = report;
-    renderValidation(report);
-    if (report.healthOk && report.initializeOk && report.toolsListOk) {
-      toast(`Validated! ${report.toolsCount} tools ready.`);
+    const report = await window.sdr.testEndpoint({ url: url || undefined, provider });
+    if (provider === 'cloudflare_quick') renderValidation(report, 'val');
+    if (state.wizardScreen === 'flow') renderValidation(report, 'wiz-val');
+    const fresh = await window.sdr.getState();
+    Object.assign(state, fresh);
+    renderStatus();
+    if (state.wizardScreen === 'flow') await updateWizardStatus();
+    if (report.ok) {
+      toast(`Validated READY! ${report.toolsCount} tools available.`);
     } else {
-      toast(`Test incomplete: ${report.error || 'check logs'}`);
+      toast(`Validation failed: ${report.error || 'check logs'}`);
     }
+    return report;
   } catch (err) {
     toast(`Test failed: ${err.message}`);
+    return null;
   }
 }
 
-/* ---------- GUIDED SETUP WIZARD ---------- */
-function setWizardStep(step) {
-  state.wizardStep = Math.max(1, Math.min(4, step));
-  document.querySelectorAll('.wstep').forEach((el) => {
-    const n = Number(el.dataset.wstep);
-    el.classList.toggle('active', n === state.wizardStep);
-    el.classList.toggle('done', n < state.wizardStep);
+/* ---------- MANDATORY THREE-MODE SETUP WIZARD ---------- */
+function selectWizardMode(mode) {
+  const valid = ['tailscale', 'cloudflare_named', 'cloudflare_quick'];
+  state.wizardSelectedMode = valid.includes(mode) ? mode : null;
+  valid.forEach((m) => {
+    const card = $(`wiz-opt-${m}`);
+    if (!card) return;
+    const isSel = state.wizardSelectedMode === m;
+    card.classList.toggle('active', isSel);
+    card.setAttribute('aria-checked', isSel ? 'true' : 'false');
   });
-  document.querySelectorAll('.wpane').forEach((el) => {
-    el.classList.toggle('active', Number(el.dataset.wpane) === state.wizardStep);
-  });
-  $('wiz-btn-back').disabled = state.wizardStep === 1;
-  $('wiz-btn-next').textContent = state.wizardStep === 4 ? 'Finish & Open Dashboard' : 'Next';
-  updateWizardStatus();
+  $('wiz-btn-continue').disabled = !state.wizardSelectedMode;
+}
+
+function showWizardScreen(screen) {
+  state.wizardScreen = screen === 'flow' ? 'flow' : 'select';
+  $('wiz-screen-select').classList.toggle('hidden', state.wizardScreen !== 'select');
+  $('wiz-screen-flow').classList.toggle('hidden', state.wizardScreen !== 'flow');
+  if (state.wizardScreen === 'flow') {
+    ['tailscale', 'cloudflare_named', 'cloudflare_quick'].forEach((m) => {
+      const el = $(`wiz-flow-${m}`);
+      if (el) el.classList.toggle('hidden', state.wizardSelectedMode !== m);
+    });
+    const labels = {
+      tailscale: 'Option A — Tailscale Funnel (Permanent HTTPS)',
+      cloudflare_named: 'Option B — Cloudflare Named Tunnel (Permanent HTTPS)',
+      cloudflare_quick: 'Option C — Cloudflare Quick Tunnel (Temporary HTTPS · No Account)',
+    };
+    $('wiz-header-sub').textContent = labels[state.wizardSelectedMode] || '';
+    $('wiz-flow-error').textContent = '';
+    updateWizardStatus();
+  } else {
+    $('wiz-header-sub').textContent = 'Choose one remote tunnel mode to configure and validate your MCP endpoint.';
+  }
+}
+
+function renderWizardStateBanner(st, desc, errText, validation) {
+  const meta = getStateMeta(st);
+  const box = $('wiz-state-box');
+  box.className = `wizard-check-box ${meta.box}`;
+  $('wiz-state-icon').textContent = meta.icon;
+  $('wiz-state-title').textContent = meta.isReady
+    ? 'Tunnel Validated & READY'
+    : `Current State: ${st}`;
+  $('wiz-state-pill').className = `pill ${meta.pill}`;
+  $('wiz-state-pill').textContent = meta.label;
+  $('wiz-state-desc').textContent = desc;
+  $('wiz-flow-error').textContent = errText || '';
+  renderValidation(validation || null, 'wiz-val');
+
+  // STRICT: Finish enabled ONLY when backend state === READY
+  $('wiz-btn-finish').disabled = !meta.isReady;
+  $('wiz-btn-retry').classList.toggle('hidden', st !== 'FAILED');
 }
 
 async function updateWizardStatus() {
-  const ts = await window.sdr.getTailscaleInfo();
-  state.tailscale = ts;
-  renderStatus();
+  if (state.wizardScreen !== 'flow' || !state.wizardSelectedMode) return;
+  const mode = state.wizardSelectedMode;
 
-  const b2 = $('wiz-ts-install-box');
-  if (ts.installed) {
-    b2.className = 'wizard-check-box ok';
-    $('wiz-ts-install-icon').textContent = '✓';
-    $('wiz-ts-install-title').textContent = 'Tailscale Installed & Ready';
-    $('wiz-ts-install-desc').textContent = 'Click Next to sign in and activate your permanent HTTPS URL.';
-    $('wiz-btn-install-ts').classList.add('hidden');
-  } else {
-    b2.className = 'wizard-check-box warn';
-    $('wiz-ts-install-icon').textContent = '!';
-    $('wiz-ts-install-title').textContent = 'Tailscale Not Found';
-    $('wiz-ts-install-desc').textContent = 'Click "Install Tailscale Now" — it will install once and auto-detect when done.';
-    $('wiz-btn-install-ts').classList.remove('hidden');
+  if (mode === 'tailscale') {
+    const ts = await window.sdr.getTailscaleInfo();
+    state.tailscale = ts;
+    renderStatus();
+
+    const binPill = $('wiz-ts-bin-pill');
+    binPill.className = `pill ${ts.installed ? 'offline' : 'missing'}`;
+    binPill.textContent = ts.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
+    $('wiz-ts-bin-desc').textContent = ts.installed
+      ? `Tailscale binary detected (${ts.path}). Next: sign in and connect this PC to your Tailnet.`
+      : 'Tailscale is not installed yet. Click "Install Tailscale" to launch the Windows installer.';
+
+    const connPill = $('wiz-ts-conn-pill');
+    if (ts.connected) {
+      connPill.className = 'pill offline';
+      connPill.textContent = 'DEVICE CONNECTED';
+      $('wiz-ts-conn-desc').textContent = `Connected to Tailnet as ${ts.dnsName}. Next: activate Funnel & validate MCP.`;
+    } else if (ts.authenticated) {
+      connPill.className = 'pill missing';
+      connPill.textContent = 'AUTHENTICATED (DISCONNECTED)';
+      $('wiz-ts-conn-desc').textContent = 'Account authenticated, but this Windows device is not connected to Tailnet yet.';
+    } else {
+      connPill.className = 'pill missing';
+      connPill.textContent = 'AUTH REQUIRED';
+      $('wiz-ts-conn-desc').textContent = 'Sign in to your Tailscale account and connect this Windows PC.';
+    }
+    $('wiz-ts-url').value = ts.funnelActive && ts.mcpUrl ? ts.mcpUrl : '';
+
+    const descMap = {
+      NOT_INSTALLED: 'Tailscale is not installed. Install it first.',
+      INSTALLED: 'Binary installed, but authentication & Tailnet connection are required.',
+      AUTHENTICATION_REQUIRED: 'Binary installed. Sign in to your Tailscale account to continue.',
+      AUTHENTICATING: 'Waiting for Tailscale browser sign-in to complete...',
+      AUTHENTICATED: 'Signed in, but Windows device is disconnected from Tailnet.',
+      CONNECTING: 'Connecting Windows device to Tailnet...',
+      CONNECTED: 'Connected to Tailnet. Click "Activate & Validate Funnel" to expose and verify MCP.',
+      ACTIVATING: 'Activating Tailscale Funnel...',
+      ACTIVE: 'Funnel active, awaiting MCP endpoint validation.',
+      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
+      READY: `Validated permanent HTTPS endpoint: ${ts.mcpUrl}`,
+      FAILED: ts.lastError || 'Tailscale Funnel activation or MCP validation failed.',
+      STOPPED: 'Tailscale Funnel is stopped.',
+    };
+    renderWizardStateBanner(ts.state, descMap[ts.state] || ts.state, ts.lastError, ts.validation);
+    return;
   }
 
-  const b3 = $('wiz-ts-auth-box');
-  if (ts.funnelActive && ts.mcpUrl) {
-    b3.className = 'wizard-check-box ok';
-    $('wiz-ts-auth-icon').textContent = '✓';
-    $('wiz-ts-auth-title').textContent = 'Permanent HTTPS Endpoint Active!';
-    $('wiz-ts-auth-desc').textContent = ts.mcpUrl;
-  } else if (ts.loggedIn && ts.dnsName) {
-    b3.className = 'wizard-check-box ok';
-    $('wiz-ts-auth-icon').textContent = '✓';
-    $('wiz-ts-auth-title').textContent = 'Signed In — Permanent Host Ready';
-    $('wiz-ts-auth-desc').textContent = `Now click "2. Activate Permanent HTTPS Link" for https://${ts.dnsName}/mcp`;
-  } else {
-    b3.className = 'wizard-check-box warn';
-    $('wiz-ts-auth-icon').textContent = '!';
-    $('wiz-ts-auth-title').textContent = 'Waiting for Tailscale Sign-In';
-    $('wiz-ts-auth-desc').textContent = 'Click "1. Sign In (Free Account)" below and approve in the browser.';
+  if (mode === 'cloudflare_named') {
+    const cfn = await window.sdr.getCloudflareNamedInfo();
+    state.cloudflareNamed = cfn;
+    renderStatus();
+
+    const binPill = $('wiz-cfn-bin-pill');
+    binPill.className = `pill ${cfn.installed ? 'offline' : 'missing'}`;
+    binPill.textContent = cfn.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
+    $('wiz-cfn-bin-desc').textContent = cfn.installed
+      ? `cloudflared detected (${cfn.path}). Installing the binary does NOT authenticate Cloudflare.`
+      : 'cloudflared is not installed yet. Download the official SHA-256 verified binary.';
+
+    const authPill = $('wiz-cfn-auth-pill');
+    authPill.className = `pill ${cfn.authenticated ? 'offline' : 'missing'}`;
+    authPill.textContent = cfn.authenticated ? 'AUTHENTICATED' : 'AUTH REQUIRED';
+    $('wiz-cfn-auth-desc').textContent = cfn.authenticated
+      ? `Cloudflare account authorized (${(cfn.tunnels || []).length} existing tunnel(s) found). Configure name & hostname below.`
+      : 'Click "Cloudflare Login" to authorize your Cloudflare zone via browser.';
+
+    if (!$('wiz-cfn-name').value && cfn.tunnelName) $('wiz-cfn-name').value = cfn.tunnelName;
+    if (!$('wiz-cfn-host').value && cfn.hostname) $('wiz-cfn-host').value = cfn.hostname;
+    $('wiz-cfn-url').value = cfn.mcpUrl || '';
+
+    const descMap = {
+      NOT_INSTALLED: 'Download cloudflared first.',
+      AUTHENTICATION_REQUIRED: 'Binary installed. Cloudflare account login is required before configuring a Named Tunnel.',
+      AUTHENTICATING: 'Waiting for Cloudflare browser login (cloudflared tunnel login)...',
+      AUTHENTICATED: 'Authenticated. Enter a Tunnel Name and Hostname, then click "Configure & Route DNS".',
+      INSTALLED: 'Named Tunnel configured. Click "Activate & Validate" to start and verify MCP.',
+      STOPPED: 'Named Tunnel configured but stopped. Click "Activate & Validate".',
+      ACTIVATING: 'Starting Cloudflare Named Tunnel and waiting for edge registration...',
+      ACTIVE: 'Named Tunnel connected, awaiting MCP validation.',
+      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
+      READY: `Validated permanent HTTPS endpoint: ${cfn.mcpUrl}`,
+      FAILED: cfn.lastError || 'Cloudflare Named Tunnel setup or MCP validation failed.',
+    };
+    renderWizardStateBanner(cfn.state, descMap[cfn.state] || cfn.state, cfn.lastError, cfn.validation);
+    return;
   }
 
-  $('wiz-out-url').value = ts.mcpUrl || state.config?.permanentMcpUrl || '';
-  $('wiz-out-token').value = state.config?.authToken || '';
+  if (mode === 'cloudflare_quick') {
+    const cf = await window.sdr.getCloudflareInfo();
+    state.cloudflare = cf;
+    const st = cf.quickState || state.tunnel?.modes?.cloudflare_quick?.state || 'NOT_INSTALLED';
+    const qSlot = state.tunnel?.modes?.cloudflare_quick || {};
+    renderStatus();
+
+    const binPill = $('wiz-cfq-bin-pill');
+    binPill.className = `pill ${cf.installed ? 'offline' : 'missing'}`;
+    binPill.textContent = cf.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
+    $('wiz-cfq-bin-desc').textContent = cf.installed
+      ? `cloudflared ready (${cf.version}). No Cloudflare login required — click "Start & Validate Quick Tunnel".`
+      : 'Download the official SHA-256 verified cloudflared binary. No account login required.';
+
+    $('wiz-cfq-url').value = qSlot.endpointUrl || '';
+    $('wiz-cfq-session').textContent = state.tunnel?.sessionStartedAt && state.tunnel?.provider === 'cloudflare_quick'
+      ? `Temporary session started: ${new Date(state.tunnel.sessionStartedAt).toLocaleString()} (expires on stop/restart · JSON-only)`
+      : 'Temporary URL expires when tunnel stops or app restarts (JSON-only, no SSE).';
+
+    const descMap = {
+      NOT_INSTALLED: 'Download cloudflared first (no Cloudflare account required).',
+      INSTALLED: 'Binary installed. Click "Start & Validate Quick Tunnel" to generate and verify a temporary URL.',
+      STOPPED: 'Quick Tunnel stopped. Click "Start & Validate Quick Tunnel".',
+      ACTIVATING: 'Starting Quick Tunnel and capturing temporary trycloudflare.com URL...',
+      ACTIVE: 'Temporary URL captured, awaiting MCP validation.',
+      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
+      READY: `Validated temporary HTTPS endpoint: ${qSlot.endpointUrl}`,
+      FAILED: qSlot.lastError || 'Quick Tunnel start or MCP validation failed.',
+    };
+    renderWizardStateBanner(st, descMap[st] || st, qSlot.lastError, qSlot.validation);
+  }
 }
 
 function openWizard() {
   $('setup-wizard').classList.remove('hidden');
-  setWizardStep(1);
+  selectWizardMode(null); // STRICT: zero preselection on Screen 1
+  showWizardScreen('select');
   clearInterval(state.wizardPoll);
   state.wizardPoll = setInterval(() => {
-    if (!$('setup-wizard').classList.contains('hidden')) updateWizardStatus();
+    if (!$('setup-wizard').classList.contains('hidden') && state.wizardScreen === 'flow') {
+      updateWizardStatus();
+    }
   }, 3500);
 }
 
@@ -461,9 +674,10 @@ function wireUi() {
     });
   });
 
-  // Dual provider cards
+  // Three-mode Dashboard provider cards
   $('card-provider-tailscale').addEventListener('click', () => selectProviderCard('tailscale'));
-  $('card-provider-cloudflare').addEventListener('click', () => selectProviderCard('cloudflare'));
+  $('card-provider-cloudflare_named').addEventListener('click', () => selectProviderCard('cloudflare_named'));
+  $('card-provider-cloudflare_quick').addEventListener('click', () => selectProviderCard('cloudflare_quick'));
 
   // Guide tabs
   document.querySelectorAll('.guide-tab').forEach((btn) => {
@@ -479,57 +693,159 @@ function wireUi() {
     toast('New Cloudflare MCP URL copied!');
   });
   $('btn-banner-chatgpt').addEventListener('click', () => {
-    selectProviderCard('cloudflare');
+    selectProviderCard('cloudflare_quick');
     selectGuideTab('chatgpt');
     $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
   $('btn-banner-gemini').addEventListener('click', () => {
-    selectProviderCard('cloudflare');
+    selectProviderCard('cloudflare_quick');
     selectGuideTab('gemini');
     $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
-  $('btn-banner-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value));
+  $('btn-banner-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value, 'cloudflare_quick'));
 
-  // Wizard
+  // Mandatory 3-Mode Setup Wizard handlers
   $('btn-open-wizard').addEventListener('click', openWizard);
   $('btn-reopen-wizard').addEventListener('click', openWizard);
-  $('wiz-btn-skip').addEventListener('click', closeWizard);
-  $('wiz-btn-back').addEventListener('click', () => setWizardStep(state.wizardStep - 1));
-  $('wiz-btn-next').addEventListener('click', async () => {
-    if (state.wizardStep < 4) {
-      setWizardStep(state.wizardStep + 1);
-    } else {
-      state.config = await window.sdr.completeSetup();
+
+  document.querySelectorAll('[data-wiz-mode]').forEach((card) => {
+    card.addEventListener('click', () => selectWizardMode(card.dataset.wizMode));
+  });
+
+  $('wiz-btn-continue').addEventListener('click', () => {
+    if (!state.wizardSelectedMode) return;
+    showWizardScreen('flow');
+  });
+
+  const handleWizardCancel = async () => {
+    try {
+      state.config = await window.sdr.cancelSetup(state.wizardSelectedMode);
+    } catch {}
+    closeWizard();
+    toast('Setup cancelled (not marked complete)');
+  };
+  $('wiz-btn-cancel-select').addEventListener('click', handleWizardCancel);
+  $('wiz-btn-cancel-flow').addEventListener('click', handleWizardCancel);
+  $('wiz-btn-back-select').addEventListener('click', () => showWizardScreen('select'));
+
+  $('wiz-btn-finish').addEventListener('click', async () => {
+    try {
+      state.config = await window.sdr.completeSetup(state.wizardSelectedMode);
+      selectProviderCard(state.wizardSelectedMode);
       closeWizard();
-      toast('Setup complete!');
+      toast('Setup verified & complete!');
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+      toast(err.message);
     }
   });
 
-  $('wiz-btn-install-ts').addEventListener('click', async () => {
-    await window.sdr.installTailscale();
-    toast('Tailscale installer launched');
+  $('wiz-btn-retry').addEventListener('click', async () => {
+    const m = state.wizardSelectedMode;
+    if (m === 'tailscale') $('wiz-btn-activate-ts').click();
+    else if (m === 'cloudflare_named') $('wiz-btn-activate-cfn').click();
+    else if (m === 'cloudflare_quick') $('wiz-btn-start-cfq').click();
   });
-  $('wiz-btn-recheck-2').addEventListener('click', updateWizardStatus);
+
+  // Path A (Tailscale) Wizard actions
+  $('wiz-btn-install-ts').addEventListener('click', async () => {
+    const res = await window.sdr.installTailscale();
+    toast(res.ok ? 'Tailscale installer launched' : `Install error: ${res.stderr}`);
+  });
   $('wiz-btn-login-ts').addEventListener('click', async () => {
     try {
       await window.sdr.tailscaleLogin();
-      toast('Sign-in window opened');
+      await updateWizardStatus();
+      toast('Tailscale sign-in window opened');
     } catch (err) {
-      $('wiz-step3-msg').textContent = err.message;
+      $('wiz-flow-error').textContent = err.message;
     }
   });
-  $('wiz-btn-activate-funnel').addEventListener('click', async () => {
-    $('wiz-step3-msg').textContent = 'Activating permanent HTTPS endpoint...';
+  $('wiz-btn-activate-ts').addEventListener('click', async () => {
+    $('wiz-flow-error').textContent = '';
     try {
       state.tunnel = await window.sdr.startTunnel('tailscale');
       state.config = (await window.sdr.getState()).config;
       await updateWizardStatus();
-      $('wiz-step3-msg').textContent = '';
-      setWizardStep(4);
-      toast('Permanent URL Activated!');
     } catch (err) {
-      $('wiz-step3-msg').textContent = `Could not activate yet: ${err.message}`;
+      $('wiz-flow-error').textContent = err.message;
+      await updateWizardStatus();
     }
+  });
+  $('wiz-btn-recheck-ts').addEventListener('click', updateWizardStatus);
+
+  // Path B (Cloudflare Named) Wizard actions
+  $('wiz-btn-install-cfn').addEventListener('click', async () => {
+    try {
+      toast('Downloading & verifying cloudflared...');
+      await window.sdr.installCloudflared();
+      await updateWizardStatus();
+      toast('cloudflared installed (next: Cloudflare Login)');
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+    }
+  });
+  $('wiz-btn-login-cfn').addEventListener('click', async () => {
+    try {
+      await window.sdr.loginCloudflareNamed();
+      await updateWizardStatus();
+      toast('Cloudflare login window opened');
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+    }
+  });
+  $('wiz-btn-config-cfn').addEventListener('click', async () => {
+    try {
+      const tunnelName = $('wiz-cfn-name').value.trim();
+      const hostname = $('wiz-cfn-host').value.trim();
+      const saved = await window.sdr.configureCloudflareNamed({ tunnelName, hostname });
+      state.config = (await window.sdr.getState()).config;
+      $('wiz-cfn-url').value = saved.mcpUrl || '';
+      await updateWizardStatus();
+      toast('Named Tunnel & DNS configured!');
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+    }
+  });
+  $('wiz-btn-activate-cfn').addEventListener('click', async () => {
+    $('wiz-flow-error').textContent = '';
+    try {
+      state.tunnel = await window.sdr.startTunnel('cloudflare_named');
+      await updateWizardStatus();
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+      await updateWizardStatus();
+    }
+  });
+  $('wiz-btn-recheck-cfn').addEventListener('click', updateWizardStatus);
+
+  // Path C (Cloudflare Quick) Wizard actions
+  $('wiz-btn-install-cfq').addEventListener('click', async () => {
+    try {
+      toast('Downloading & verifying cloudflared...');
+      await window.sdr.installCloudflared();
+      await updateWizardStatus();
+      toast('cloudflared ready — start Quick Tunnel now');
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+    }
+  });
+  $('wiz-btn-start-cfq').addEventListener('click', async () => {
+    $('wiz-flow-error').textContent = '';
+    try {
+      toast('Starting & validating Quick Tunnel...');
+      state.tunnel = await window.sdr.startTunnel('cloudflare_quick');
+      state.config = (await window.sdr.getState()).config;
+      await updateWizardStatus();
+    } catch (err) {
+      $('wiz-flow-error').textContent = err.message;
+      await updateWizardStatus();
+    }
+  });
+  $('wiz-btn-recheck-cfq').addEventListener('click', async () => {
+    const u = $('wiz-cfq-url').value;
+    if (u) await runEndpointTest(u, 'cloudflare_quick');
+    else await updateWizardStatus();
   });
 
   // Token & Server
@@ -562,8 +878,8 @@ function wireUi() {
     }
   });
 
-  // Tailscale actions
-  $('btn-test-ts').addEventListener('click', () => runEndpointTest($('input-public-url').value));
+  // Dashboard Option A: Tailscale actions
+  $('btn-test-ts').addEventListener('click', () => runEndpointTest($('input-public-url').value, 'tailscale'));
   $('btn-ts-funnel').addEventListener('click', async () => {
     if ((state.tunnel?.provider === 'tailscale' && state.tunnel?.running) || state.tailscale?.funnelActive) {
       state.tunnel = await window.sdr.stopTunnel('tailscale');
@@ -578,15 +894,70 @@ function wireUi() {
       state.config = (await window.sdr.getState()).config;
       $('cf-new-url-banner').classList.add('hidden');
       renderStatus();
-      toast('Permanent URL Live!');
+      toast(state.tunnel.state === 'READY' ? 'Tailscale Funnel READY!' : `Tailscale state: ${state.tunnel.state}`);
     } catch (err) {
-      openWizard();
-      setWizardStep(state.tailscale?.installed ? 3 : 2);
+      state.tailscale = await window.sdr.getTailscaleInfo();
+      renderStatus();
       toast(err.message);
     }
   });
 
-  // Cloudflare actions
+  // Dashboard Option B: Cloudflare Named actions
+  $('btn-cfn-install').addEventListener('click', async () => {
+    try {
+      toast('Installing & verifying cloudflared...');
+      await window.sdr.installCloudflared();
+      state.cloudflare = await window.sdr.getCloudflareInfo();
+      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+      renderStatus();
+      toast('cloudflared installed!');
+    } catch (err) {
+      toast(`Install failed: ${err.message}`);
+    }
+  });
+  $('btn-cfn-login').addEventListener('click', async () => {
+    try {
+      await window.sdr.loginCloudflareNamed();
+      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+      renderStatus();
+      toast('Cloudflare login launched');
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $('btn-cfn-configure').addEventListener('click', async () => {
+    try {
+      const tunnelName = $('input-cfn-name').value.trim();
+      const hostname = $('input-cfn-host').value.trim();
+      await window.sdr.configureCloudflareNamed({ tunnelName, hostname });
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
+      renderStatus();
+      toast('Named Tunnel & DNS saved!');
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $('btn-cfn-start').addEventListener('click', async () => {
+    try {
+      toast('Starting Cloudflare Named Tunnel...');
+      state.tunnel = await window.sdr.startTunnel('cloudflare_named');
+      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+      renderStatus();
+      toast(state.tunnel.state === 'READY' ? 'Named Tunnel READY!' : `Named Tunnel state: ${state.tunnel.state}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $('btn-cfn-stop').addEventListener('click', async () => {
+    state.tunnel = await window.sdr.stopTunnel('cloudflare_named');
+    state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+    renderStatus();
+    toast('Named Tunnel stopped');
+  });
+  $('btn-cfn-test').addEventListener('click', () => runEndpointTest($('input-cfn-url').value, 'cloudflare_named'));
+
+  // Dashboard Option C: Cloudflare Quick actions
   $('btn-cf-install').addEventListener('click', async () => {
     $('cf-progress-wrap').classList.remove('hidden');
     $('cf-progress-fill').style.width = '2%';
@@ -594,6 +965,7 @@ function wireUi() {
     try {
       await window.sdr.installCloudflared();
       state.cloudflare = await window.sdr.getCloudflareInfo();
+      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
       state.prereqs = await window.sdr.checkPrereqs();
       renderStatus();
       renderPrereqs();
@@ -607,15 +979,16 @@ function wireUi() {
   $('btn-cf-start').addEventListener('click', async () => {
     try {
       toast('Starting Cloudflare Quick Tunnel...');
-      const res = await window.sdr.startTunnel('cloudflare');
+      const res = await window.sdr.startTunnel('cloudflare_quick');
       state.tunnel = res;
+      state.cloudflare = await window.sdr.getCloudflareInfo();
       state.config = (await window.sdr.getState()).config;
       renderStatus();
       if (res.urlChanged) {
         $('cf-new-url-banner').classList.remove('hidden');
         toast('New temporary URL — update your connector!');
       } else {
-        toast('Quick Tunnel active!');
+        toast(res.state === 'READY' ? 'Quick Tunnel READY!' : `Quick Tunnel state: ${res.state}`);
       }
     } catch (err) {
       toast(`Cloudflare error: ${err.message}`);
@@ -623,12 +996,13 @@ function wireUi() {
   });
 
   $('btn-cf-stop').addEventListener('click', async () => {
-    state.tunnel = await window.sdr.stopTunnel('cloudflare');
+    state.tunnel = await window.sdr.stopTunnel('cloudflare_quick');
+    state.cloudflare = await window.sdr.getCloudflareInfo();
     renderStatus();
     toast('Quick Tunnel stopped');
   });
 
-  $('btn-cf-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value));
+  $('btn-cf-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value, 'cloudflare_quick'));
 
   // Security & Permissions
   $('chk-require-auth').addEventListener('change', async (e) => {
@@ -915,7 +1289,7 @@ function wireHistoryUi() {
   wireEvents();
   const initial = await window.sdr.getState();
   Object.assign(state, initial);
-  selectProviderCard(state.config?.preferredProvider === 'cloudflare' ? 'cloudflare' : 'tailscale');
+  selectProviderCard(state.config?.preferredProvider || 'tailscale');
   renderStats();
   renderToolCalls();
   renderPermissions();

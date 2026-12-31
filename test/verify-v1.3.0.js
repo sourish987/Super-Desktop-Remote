@@ -80,7 +80,10 @@ function httpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body =
       assert(src.includes('MAX_DOWNLOAD_BYTES'), 'Missing download size cap');
       assert(src.includes("proc.on('error'"), "Missing cloudflared proc.on('error')");
       assert(src.includes('lineBuffers'), 'Missing persistent lineBuffers');
-      assert(src.includes('taskkill /PID'), 'Missing Windows tree kill');
+      assert(
+        src.includes('taskkill /PID') || src.includes("execFilePromise('taskkill', ['/PID'"),
+        'Missing Windows tree kill'
+      );
     });
 
     // 2. ConfigStore defaults
@@ -240,7 +243,7 @@ function httpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body =
       assert.strictEqual(res.status, 200);
       const data = JSON.parse(res.body);
       assert.strictEqual(data.ok, true);
-      assert.strictEqual(data.version, '1.3.0');
+      assert.strictEqual(data.version, require('../package.json').version);
       assert.strictEqual(data.activeRunId, undefined);
       assert.strictEqual(data.toolsEnabled, undefined);
     });
