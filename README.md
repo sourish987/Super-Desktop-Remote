@@ -1,43 +1,76 @@
-# Super-Desktop-Remote
+<p align="center">
+  <img src="assets/logo.svg" alt="Super-Desktop-Remote Logo" width="120" />
+</p>
 
-Self-hosted, **zero-quota**, commercial-grade Windows desktop MCP (Model Context Protocol) server with a graphical UI, live tool-call inspector, native screen capture, granular system-level permission toggles, and a **single permanent HTTPS endpoint** powered by Tailscale Funnel.
+<h1 align="center">Super-Desktop-Remote</h1>
 
-Connect **Gemini, Claude, ChatGPT, Cursor, or VS Code** to your Windows PC from any network — once — with **no monthly tool-call limits**, **no VPS**, and **no custom domain purchase**.
+<p align="center">
+  Self-hosted, zero-quota Windows remote MCP server with a guided desktop UI, live tool-call inspector, native screen capture, and a permanent HTTPS endpoint.
+</p>
 
-## Key Features
+<p align="center">
+  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Download-v1.0.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.0.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-1e293b?style=for-the-badge" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-2563eb?style=for-the-badge" alt="MCP Streamable HTTP" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
+</p>
 
-- **Packaged Windows Installer (`.exe`)**: Built with Electron + NSIS (`Super-Desktop-Remote-Setup-1.0.0.exe`) with Desktop & Start Menu shortcuts and a clean Add/Remove Programs uninstaller.
-- **Bundled Core Runtime**: Node.js, Chromium UI, Streamable HTTP MCP server (`/mcp`), clipboard control, system/GPU telemetry, and native Windows screen capture (`desktopCapturer`) are bundled inside the app.
-- **One-Path Guided Setup Wizard**: A clean 4-step first-run wizard (`Next → Next → Next → Finish`) that guides users through installing Tailscale, signing in once, and activating a permanent `https://<pc-name>.<tailnet>.ts.net/mcp` URL that persists across reboots.
-- **Live Screen Capture in Chat**: `capture_screen` returns JPEG screenshots directly as MCP `image` content blocks so cloud LLMs can visually inspect results and show previews right inside the Live Tool Call Inspector.
-- **Live Tool Call Inspector & Logs**: Real-time feed of every MCP tool invocation with arguments JSON, execution latency (ms), status badges (`OK` / `BLOCKED` / `ERROR`), response summaries, and captured screenshot thumbnails.
-- **Granular System-Level Permissions & Sandbox**: 18 individual ability toggles plus an **Allowed Roots** folder sandbox. Disabled tools are hidden from `tools/list` and immediately blocked on `tools/call`.
-- **Bearer Auth by Default**: Auto-generated strong per-installation Bearer token (`sdr_...`) with show/hide, one-click copy, and regenerate controls.
+---
 
-## Included MCP Tools
+**Super-Desktop-Remote** lets cloud and mobile AI clients (**Gemini, Claude, ChatGPT, Cursor, VS Code**) securely control your Windows PC over the Model Context Protocol (MCP) — without monthly relay quotas, rented VPS instances, or custom domain purchases.
 
-| Category | Tools | Default State |
+Every core component runs locally inside a single packaged Windows application. Remote reachability uses a single, free, persistent **Tailscale Funnel** HTTPS URL (`https://<pc-name>.<tailnet>.ts.net/mcp`) configured once through the built-in setup wizard.
+
+## Architecture
+
+```text
+Mobile / Web AI Client (Gemini, Claude, ChatGPT)
+        │
+        ▼  HTTPS (MCP Streamable HTTP + Bearer Token)
+Tailscale Funnel (free, permanent, zero-domain)
+        │
+        ▼  Localhost (127.0.0.1:8787/mcp)
+Super-Desktop-Remote Desktop App
+  ├── Permission Gate & Folder Sandbox (Allowed Roots)
+  ├── Execution Engine (Filesystem, Shell, Processes, Clipboard, Telemetry)
+  ├── Native Screen Capture (returns JPEG image blocks directly in chat)
+  └── Live UI (Dashboard, Tool-Call Inspector, Logs, Setup Wizard)
+```
+
+## Highlights
+
+- **Single Packaged Installer (`Super-Desktop-Remote-Setup-1.0.0.exe`)** — Standard NSIS setup wizard with Start Menu & Desktop shortcuts and clean uninstall via Windows Settings → Apps.
+- **Zero External Runtime Required** — Node.js, Electron UI, MCP HTTP server, clipboard bridge, and screen capture ship inside the installer.
+- **One-Path Guided Setup Wizard** — First-run 4-step wizard (`Engine → Install Bridge → Connect & Activate → Copy Permanent URL`). No temporary URLs that change on restart.
+- **Native Screen Capture in Chat** — The `capture_screen` tool returns compressed JPEG screenshots directly as MCP `image` content blocks and mirrors previews inside the Live Tool Calls tab.
+- **Live Tool-Call Inspector** — Observe every incoming LLM call in real time: tool name, JSON arguments, status (`OK` / `BLOCKED` / `ERROR`), execution time (ms), response preview, and screenshots.
+- **18 System-Level Permission Toggles** — Flip individual capabilities on or off at runtime. Disabled tools are omitted from `tools/list` and rejected immediately on `tools/call`.
+- **Default-Safe Controls** — Bearer authentication and **Allowed Roots** folder sandboxing start **ON**. Destructive tools (`delete_path`, `kill_process`, `window_focus`) start **OFF**.
+
+## Tool Catalog
+
+| Group | Tools | Default |
 | :--- | :--- | :--- |
-| Filesystem | `list_directory`, `read_file`, `write_file`, `edit_block`, `create_directory`, `search_files` | Enabled (sandboxed to Allowed Roots) |
-| Destructive Filesystem | `delete_path` | **Disabled** (opt-in) |
-| Terminal & Processes | `run_command`, `start_process`, `read_process_output`, `list_processes` | Enabled (safety blocklist active) |
-| Process Control | `kill_process` | **Disabled** (opt-in) |
+| Filesystem | `list_directory`, `read_file`, `write_file`, `edit_block`, `create_directory`, `search_files` | Enabled (sandboxed) |
+| Destructive FS | `delete_path` | **Disabled** |
+| Terminal & Processes | `run_command`, `start_process`, `read_process_output`, `list_processes` | Enabled (command blocklist active) |
+| Process Termination | `kill_process` | **Disabled** |
 | Vision | `capture_screen` | Enabled |
 | Clipboard | `get_clipboard`, `set_clipboard` | Enabled |
 | System & Windows | `get_system_stats`, `list_windows` | Enabled |
-| Window Focus | `focus_window` | **Disabled** (opt-in) |
+| Window Focus | `focus_window` | **Disabled** |
 
-## Quick Start (End Users)
+## Installation & First-Time Setup
 
-1. Download and run **`Super-Desktop-Remote-Setup-1.0.0.exe`** from GitHub Releases.
-2. Launch **Super-Desktop-Remote**.
-3. Follow the built-in **4-Step Setup Wizard**:
-   - **Step 1:** Verify bundled core engine (auto-ready).
-   - **Step 2:** Install Tailscale if not already present.
-   - **Step 3:** Sign in once (free account) and click **Activate Permanent HTTPS Link**.
-   - **Step 4:** Copy your permanent **HTTPS MCP URL** and **Bearer Token** once into your AI client's custom MCP connector.
+1. Download **`Super-Desktop-Remote-Setup-1.0.0.exe`** from the [Releases page](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.0.0) and run the installer.
+2. Launch **Super-Desktop-Remote**. The built-in 4-step setup wizard opens automatically:
+   1. **Engine** — Confirms the bundled MCP engine and screen capture runtime are ready.
+   2. **Install Bridge** — Checks for Tailscale and provides a one-click installer if missing.
+   3. **Connect & Activate** — Opens Tailscale sign-in (free account) and activates your permanent Funnel HTTPS endpoint.
+   4. **Copy Permanent URL** — Copy your permanent `https://<pc-name>.<tailnet>.ts.net/mcp` URL and Bearer Token once into your AI client connector.
+3. Done. Your endpoint persists across app restarts and PC reboots.
 
-## Build From Source
+## Building From Source
 
 ```powershell
 git clone https://github.com/sourish987/Super-Desktop-Remote.git
@@ -46,14 +79,14 @@ npm install
 npm run build
 ```
 
-The installer is generated at `dist/Super-Desktop-Remote-Setup-1.0.0.exe`.
+The NSIS installer is output to `dist/Super-Desktop-Remote-Setup-1.0.0.exe`.
 
-## Security Notice
+## Security
 
-This application grants remote access to local files and shell commands under your Windows user account. Keep **Require Bearer Auth Token** and **Enable Folder Sandbox** turned **ON** whenever the permanent HTTPS endpoint is active. Never commit `config.json` or your personal Bearer token to version control.
+This software executes filesystem and PowerShell commands under the signed-in Windows user account. Keep **Require Bearer Auth Token** and **Enable Folder Sandbox** enabled whenever Funnel is active. Per-installation settings and tokens are stored outside the repository at `%APPDATA%\super-desktop-remote\config.json`.
 
 See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
