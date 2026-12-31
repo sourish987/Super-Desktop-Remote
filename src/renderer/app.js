@@ -1,12 +1,18 @@
 const state = {
+  version: '1.2.0',
   config: null,
   server: null,
   tunnel: null,
   tailscale: null,
+  cloudflare: null,
+  historyOverview: null,
+  historyRuns: [],
+  historyCalls: [],
   stats: null,
   logs: [],
   toolCalls: [],
   prereqs: [],
+  selectedProvider: 'tailscale',
   wizardStep: 1,
   wizardPoll: null,
 };
@@ -30,11 +36,13 @@ const PERM_LABELS = {
   system_stats: ['System & GPU Stats', 'Read CPU, RAM, uptime, and nvidia-smi'],
   window_list: ['List Open Windows', 'Enumerate titled desktop windows'],
   window_focus: ['Focus Desktop Window', 'Bring a window to foreground'],
+  history_read: ['Read Session History & Recovery', 'Allow read-only AI access to SQLite run logs & recovery briefs'],
 };
 
 const TAB_TITLES = {
   dashboard: 'Dashboard & Connect',
   inspector: 'Live Tool Calls',
+  history: 'History & Recovery',
   permissions: 'Permissions & Sandbox',
   logs: 'Live Logs',
   setup: 'System & Setup',
@@ -57,7 +65,65 @@ function toast(msg = 'Copied!') {
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 2000);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+}
+
+function selectProviderCard(provider) {
+  state.selectedProvider = provider === 'cloudflare' ? 'cloudflare' : 'tailscale';
+  $('card-provider-tailscale').classList.toggle('active', state.selectedProvider === 'tailscale');
+  $('card-provider-cloudflare').classList.toggle('active', state.selectedProvider === 'cloudflare');
+  $('panel-tailscale').classList.toggle('hidden', state.selectedProvider !== 'tailscale');
+  $('panel-cloudflare').classList.toggle('hidden', state.selectedProvider !== 'cloudflare');
+  renderStatus();
+}
+
+function selectGuideTab(guide) {
+  const target = guide === 'gemini' ? 'gemini' : 'chatgpt';
+  document.querySelectorAll('.guide-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.guide === target);
+  });
+  $('guide-chatgpt').classList.toggle('active', target === 'chatgpt');
+  $('guide-gemini').classList.toggle('active', target === 'gemini');
+}
+
+function renderValidation(report) {
+  const h = $('val-health');
+  const i = $('val-init');
+  const t = $('val-tools');
+  if (!report) {
+    h.className = 'val-chip';
+    h.textContent = '/health: —';
+    i.className = 'val-chip';
+    i.textContent = 'initialize: —';
+    t.className = 'val-chip';
+    t.textContent = 'tools/list: —';
+    return;
+  }
+  h.className = `val-chip ${report.healthOk ? 'ok' : 'fail'}`;
+  h.textContent = `/health: ${report.healthOk ? 'OK' : 'FAIL'}`;
+  i.className = `val-chip ${report.initializeOk ? 'ok' : 'fail'}`;
+  i.textContent = `initialize: ${report.initializeOk ? 'OK' : 'FAIL'}`;
+  t.className = `val-chip ${report.toolsListOk ? 'ok' : 'fail'}`;
+  t.textContent = `tools/list: ${report.toolsListOk ? `${report.toolsCount} tools` : 'FAIL'}`;
+}
+
+function renderCloudflareHistory() {
+  const wrap = $('cf-history-list');
+  const activeCf = state.tunnel?.provider === 'cloudflare' && state.tunnel?.running ? state.tunnel.mcpUrl : null;
+  const hist = (state.config?.cloudflareHistory || []).filter((u) => u && u !== activeCf);
+  if (!hist.length) {
+    wrap.innerHTML = '<div class="subtitle">No previous Quick Tunnel URLs recorded yet.</div>';
+    return;
+  }
+  wrap.innerHTML = hist
+    .map(
+      (u) => `
+      <div class="history-row">
+        <span>${escapeHtml(u)}</span>
+        <span class="pill offline">EXPIRED</span>
+      </div>`
+    )
+    .join('');
 }
 
 function renderStatus() {
@@ -67,21 +133,79 @@ function renderStatus() {
   $('btn-toggle-server').textContent = srvOn ? 'Stop Server' : 'Start Server';
   $('btn-toggle-server').className = `btn ${srvOn ? 'danger' : 'primary'}`;
 
-  const funnelOn = !!state.tunnel?.running || !!state.tailscale?.funnelActive;
-  const pubMcp = state.tunnel?.mcpUrl || state.tailscale?.mcpUrl || state.config?.permanentMcpUrl || '';
-  const liveLabel = funnelOn && pubMcp ? 'Permanent URL Live' : pubMcp ? 'Saved (Offline)' : 'Not Activated';
+  const tunnel = state.tunnel || {};
+  const isCfActive = tunnel.provider === 'cloudflare' && tunnel.running;
+  const isTsActive = (tunnel.provider === 'tailscale' && tunnel.running) || !!state.tailscale?.funnelActive;
 
-  $('dot-tunnel').className = `dot ${funnelOn && pubMcp ? 'online' : 'offline'}`;
-  $('txt-tunnel-side').textContent = funnelOn && pubMcp ? 'Permanent URL Live' : 'Permanent Link Offline';
-  $('tunnel-pill').className = `pill ${funnelOn && pubMcp ? 'online' : 'offline'}`;
-  $('tunnel-pill').textContent = liveLabel;
-  $('btn-ts-funnel').textContent = funnelOn ? 'Disable Funnel' : 'Activate Permanent URL';
+  // Sidebar + header active provider pill
+  if (isCfActive) {
+    $('dot-tunnel').className = `dot ${tunnel.cfState === 'connected' ? 'online' : 'warn'}`;
+    $('txt-tunnel-side').textContent = 'Cloudflare Temp Live';
+    $('active-provider-pill').className = `pill ${tunnel.cfState === 'connected' ? 'online' : 'missing'}`;
+    $('active-provider-pill').textContent = 'Active: Cloudflare (Temp)';
+  } else if (isTsActive) {
+    $('dot-tunnel').className = 'dot online';
+    $('txt-tunnel-side').textContent = 'Tailscale Funnel Live';
+    $('active-provider-pill').className = 'pill online';
+    $('active-provider-pill').textContent = 'Active: Tailscale (Permanent)';
+  } else {
+    $('dot-tunnel').className = 'dot offline';
+    $('txt-tunnel-side').textContent = 'Remote Tunnel Offline';
+    $('active-provider-pill').className = 'pill offline';
+    $('active-provider-pill').textContent = 'No Active Tunnel';
+  }
 
-  $('input-local-url').value = state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
+  // Tailscale panel
+  const pubMcp =
+    (tunnel.provider === 'tailscale' ? tunnel.mcpUrl : null) ||
+    state.tailscale?.mcpUrl ||
+    state.config?.permanentMcpUrl ||
+    '';
+  const tsLabel = isTsActive && pubMcp ? 'Permanent URL Live' : pubMcp ? 'Saved (Offline)' : 'Not Activated';
+  $('tunnel-pill').className = `pill ${isTsActive && pubMcp ? 'online' : 'offline'}`;
+  $('tunnel-pill').textContent = tsLabel;
+  $('btn-ts-funnel').textContent = isTsActive ? 'Disable Funnel' : 'Activate Permanent URL';
   $('input-public-url').value = pubMcp;
+
+  // Cloudflare panel
+  const cfInstalled = !!state.cloudflare?.installed;
+  $('cf-install-pill').className = `pill ${cfInstalled ? 'online' : 'missing'}`;
+  $('cf-install-pill').textContent = cfInstalled ? 'INSTALLED' : 'NOT INSTALLED';
+  $('cf-install-info').textContent = cfInstalled
+    ? `Ready: ${state.cloudflare.version} (${state.cloudflare.path})`
+    : 'Click "Install cloudflared" to download the official Windows binary into app data.';
+  $('btn-cf-install').textContent = cfInstalled ? 'Reinstall cloudflared' : 'Install cloudflared';
+
+  const cfState = tunnel.provider === 'cloudflare' ? tunnel.cfState || 'stopped' : 'stopped';
+  const cfStateMap = {
+    stopped: ['offline', 'Stopped'],
+    starting: ['missing', 'Starting...'],
+    validating: ['missing', 'Validating...'],
+    connected: ['online', 'Live (Validated)'],
+    warning: ['missing', 'Live (Check Warning)'],
+    failed: ['missing', 'Failed'],
+  };
+  const [cfPillCls, cfPillTxt] = cfStateMap[cfState] || ['offline', 'Stopped'];
+  $('cf-state-pill').className = `pill ${cfPillCls}`;
+  $('cf-state-pill').textContent = cfPillTxt;
+  $('btn-cf-start').classList.toggle('hidden', isCfActive);
+  $('btn-cf-stop').classList.toggle('hidden', !isCfActive);
+
+  const cfMcpUrl = isCfActive ? tunnel.mcpUrl || '' : '';
+  $('input-cf-url').value = cfMcpUrl;
+  renderValidation(tunnel.lastValidation);
+  renderCloudflareHistory();
+
+  // Common URLs & Snippets
+  $('input-local-url').value = state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
   $('input-token').value = state.config?.authToken || '';
 
-  const activeUrl = pubMcp || state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
+  const activeUrl =
+    (state.selectedProvider === 'cloudflare' && cfMcpUrl) ||
+    pubMcp ||
+    cfMcpUrl ||
+    state.server?.localUrl ||
+    'http://127.0.0.1:8787/mcp';
   const tok = state.config?.authToken || '';
   $('snippet-json').value = JSON.stringify(
     {
@@ -226,6 +350,23 @@ function renderPrereqs() {
     .join('');
 }
 
+/* ---------- ENDPOINT TEST HELPER ---------- */
+async function runEndpointTest(url) {
+  try {
+    toast('Testing MCP endpoint...');
+    const report = await window.sdr.testEndpoint(url || undefined);
+    if (state.tunnel) state.tunnel.lastValidation = report;
+    renderValidation(report);
+    if (report.healthOk && report.initializeOk && report.toolsListOk) {
+      toast(`Validated! ${report.toolsCount} tools ready.`);
+    } else {
+      toast(`Test incomplete: ${report.error || 'check logs'}`);
+    }
+  } catch (err) {
+    toast(`Test failed: ${err.message}`);
+  }
+}
+
 /* ---------- GUIDED SETUP WIZARD ---------- */
 function setWizardStep(step) {
   state.wizardStep = Math.max(1, Math.min(4, step));
@@ -271,7 +412,7 @@ async function updateWizardStatus() {
   } else if (ts.loggedIn && ts.dnsName) {
     b3.className = 'wizard-check-box ok';
     $('wiz-ts-auth-icon').textContent = '✓';
-    $('wiz-ts-auth-title').textContent = `Signed In — Permanent Host Ready`;
+    $('wiz-ts-auth-title').textContent = 'Signed In — Permanent Host Ready';
     $('wiz-ts-auth-desc').textContent = `Now click "2. Activate Permanent HTTPS Link" for https://${ts.dnsName}/mcp`;
   } else {
     b3.className = 'wizard-check-box warn';
@@ -319,6 +460,36 @@ function wireUi() {
     });
   });
 
+  // Dual provider cards
+  $('card-provider-tailscale').addEventListener('click', () => selectProviderCard('tailscale'));
+  $('card-provider-cloudflare').addEventListener('click', () => selectProviderCard('cloudflare'));
+
+  // Guide tabs
+  document.querySelectorAll('.guide-tab').forEach((btn) => {
+    btn.addEventListener('click', () => selectGuideTab(btn.dataset.guide));
+  });
+
+  // Alert banner actions
+  $('btn-dismiss-banner').addEventListener('click', () => $('cf-new-url-banner').classList.add('hidden'));
+  $('btn-banner-copy').addEventListener('click', async () => {
+    const u = $('input-cf-url').value;
+    if (!u) return;
+    await window.sdr.copyText(u);
+    toast('New Cloudflare MCP URL copied!');
+  });
+  $('btn-banner-chatgpt').addEventListener('click', () => {
+    selectProviderCard('cloudflare');
+    selectGuideTab('chatgpt');
+    $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+  $('btn-banner-gemini').addEventListener('click', () => {
+    selectProviderCard('cloudflare');
+    selectGuideTab('gemini');
+    $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+  $('btn-banner-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value));
+
+  // Wizard
   $('btn-open-wizard').addEventListener('click', openWizard);
   $('btn-reopen-wizard').addEventListener('click', openWizard);
   $('wiz-btn-skip').addEventListener('click', closeWizard);
@@ -349,7 +520,7 @@ function wireUi() {
   $('wiz-btn-activate-funnel').addEventListener('click', async () => {
     $('wiz-step3-msg').textContent = 'Activating permanent HTTPS endpoint...';
     try {
-      state.tunnel = await window.sdr.startTunnel();
+      state.tunnel = await window.sdr.startTunnel('tailscale');
       state.config = (await window.sdr.getState()).config;
       await updateWizardStatus();
       $('wiz-step3-msg').textContent = '';
@@ -360,6 +531,7 @@ function wireUi() {
     }
   });
 
+  // Token & Server
   $('btn-toggle-token').addEventListener('click', () => {
     const inp = $('input-token');
     const isPwd = inp.type === 'password';
@@ -389,18 +561,21 @@ function wireUi() {
     }
   });
 
+  // Tailscale actions
+  $('btn-test-ts').addEventListener('click', () => runEndpointTest($('input-public-url').value));
   $('btn-ts-funnel').addEventListener('click', async () => {
-    if (state.tunnel?.running || state.tailscale?.funnelActive) {
-      state.tunnel = await window.sdr.stopTunnel();
+    if ((state.tunnel?.provider === 'tailscale' && state.tunnel?.running) || state.tailscale?.funnelActive) {
+      state.tunnel = await window.sdr.stopTunnel('tailscale');
       state.tailscale = await window.sdr.getTailscaleInfo();
       renderStatus();
-      toast('Funnel disabled');
+      toast('Tailscale Funnel disabled');
       return;
     }
     try {
-      state.tunnel = await window.sdr.startTunnel();
+      state.tunnel = await window.sdr.startTunnel('tailscale');
       state.tailscale = await window.sdr.getTailscaleInfo();
       state.config = (await window.sdr.getState()).config;
+      $('cf-new-url-banner').classList.add('hidden');
       renderStatus();
       toast('Permanent URL Live!');
     } catch (err) {
@@ -410,6 +585,51 @@ function wireUi() {
     }
   });
 
+  // Cloudflare actions
+  $('btn-cf-install').addEventListener('click', async () => {
+    $('cf-progress-wrap').classList.remove('hidden');
+    $('cf-progress-fill').style.width = '2%';
+    $('cf-progress-text').textContent = 'Starting download...';
+    try {
+      await window.sdr.installCloudflared();
+      state.cloudflare = await window.sdr.getCloudflareInfo();
+      state.prereqs = await window.sdr.checkPrereqs();
+      renderStatus();
+      renderPrereqs();
+      toast('cloudflared installed!');
+    } catch (err) {
+      $('cf-progress-text').textContent = `Install failed: ${err.message}`;
+      toast(`Install failed: ${err.message}`);
+    }
+  });
+
+  $('btn-cf-start').addEventListener('click', async () => {
+    try {
+      toast('Starting Cloudflare Quick Tunnel...');
+      const res = await window.sdr.startTunnel('cloudflare');
+      state.tunnel = res;
+      state.config = (await window.sdr.getState()).config;
+      renderStatus();
+      if (res.urlChanged) {
+        $('cf-new-url-banner').classList.remove('hidden');
+        toast('New temporary URL — update your connector!');
+      } else {
+        toast('Quick Tunnel active!');
+      }
+    } catch (err) {
+      toast(`Cloudflare error: ${err.message}`);
+    }
+  });
+
+  $('btn-cf-stop').addEventListener('click', async () => {
+    state.tunnel = await window.sdr.stopTunnel('cloudflare');
+    renderStatus();
+    toast('Quick Tunnel stopped');
+  });
+
+  $('btn-cf-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value));
+
+  // Security & Permissions
   $('chk-require-auth').addEventListener('change', async (e) => {
     state.config = await window.sdr.updateConfig({ requireAuth: e.target.checked });
     renderStatus();
@@ -422,6 +642,7 @@ function wireUi() {
     renderPermissions();
   });
 
+  // Logs & Inspector
   $('btn-clear-calls').addEventListener('click', () => window.sdr.clearToolCalls());
   $('btn-clear-logs').addEventListener('click', () => window.sdr.clearLogs());
   $('btn-copy-logs').addEventListener('click', async () => {
@@ -434,6 +655,7 @@ function wireUi() {
   $('btn-recheck-prereqs').addEventListener('click', async () => {
     state.prereqs = await window.sdr.checkPrereqs();
     state.tailscale = await window.sdr.getTailscaleInfo();
+    state.cloudflare = await window.sdr.getCloudflareInfo();
     renderPrereqs();
     renderStatus();
     toast('Status refreshed');
@@ -471,19 +693,229 @@ function wireEvents() {
     state.tunnel = s;
     renderStatus();
   });
+  window.sdr.onEvent('event:prereq_progress', (p) => {
+    if (p.id === 'cloudflared') {
+      $('cf-progress-wrap').classList.remove('hidden');
+      $('cf-progress-fill').style.width = `${p.percent || 0}%`;
+      $('cf-progress-text').textContent = `${p.percent || 0}% — ${p.status || ''}`;
+    }
+  });
+}
+
+/* ---------- PERSISTENT HISTORY & RECOVERY ---------- */
+function getHistoryFilters() {
+  return {
+    runId: $('hist-run-filter')?.value || undefined,
+    status: $('hist-status-filter')?.value || 'ALL',
+    toolName: $('hist-tool-filter')?.value.trim() || undefined,
+    dateFrom: $('hist-date-from')?.value || undefined,
+    dateTo: $('hist-date-to')?.value || undefined,
+    limit: 200,
+    order: 'DESC',
+  };
+}
+
+function statusPillClass(st) {
+  if (st === 'SUCCESS') return 'online';
+  if (st === 'INTERRUPTED' || st === 'RUNNING' || st === 'PENDING' || st === 'UNKNOWN') return 'missing';
+  return 'offline';
+}
+
+function renderHistoryOverview() {
+  const ov = state.historyOverview;
+  if (!ov) return;
+  $('hist-active-run').textContent = ov.activeRunId || '—';
+  $('hist-total-runs').textContent = ov.totalRuns ?? 0;
+  $('hist-int-ops').textContent = ov.interruptedOps ?? 0;
+  $('nav-int-count').textContent = ov.interruptedOps ?? 0;
+  $('hist-integrity').textContent = ov.integrity?.ok ? 'OK' : 'CHECK';
+  $('hist-recovery-alert').classList.toggle('hidden', !(ov.interruptedOps > 0));
+}
+
+function renderHistoryRuns() {
+  const sel = $('hist-run-filter');
+  const prev = sel.value;
+  sel.innerHTML =
+    '<option value="">All Runs</option>' +
+    (state.historyRuns || [])
+      .map(
+        (r) =>
+          `<option value="${escapeHtml(r.run_id)}">${escapeHtml(r.run_id)} · ${escapeHtml(r.status)} (${r.total_calls} calls)</option>`
+      )
+      .join('');
+  if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+}
+
+function renderHistoryCalls() {
+  const wrap = $('hist-table-wrap');
+  const rows = state.historyCalls || [];
+  if (!rows.length) {
+    wrap.innerHTML = '<div class="empty-state">No persistent tool calls match the current filter.</div>';
+    return;
+  }
+  wrap.innerHTML = rows
+    .map((r) => {
+      const cls = statusPillClass(r.status);
+      const t = new Date(r.started_at).toLocaleString();
+      return `
+        <div class="hist-item">
+          <div class="hist-item-top">
+            <span class="call-tool">${escapeHtml(r.tool_name)}</span>
+            <div class="hist-item-meta">
+              <span>${escapeHtml(r.run_id)}</span>
+              <span class="pill ${cls}">${escapeHtml(r.status)}</span>
+              <span>${r.duration_ms ?? 0} ms</span>
+              <span>${escapeHtml(t)}</span>
+              <button class="btn secondary sm" data-hist-detail="${escapeHtml(r.tool_call_id)}">Details</button>
+            </div>
+          </div>
+          <div id="hist-det-${escapeHtml(r.tool_call_id)}" class="hist-detail hidden"></div>
+        </div>
+      `;
+    })
+    .join('');
+
+  wrap.querySelectorAll('[data-hist-detail]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.histDetail;
+      const box = $(`hist-det-${id}`);
+      if (!box) return;
+      if (!box.classList.contains('hidden')) {
+        box.classList.add('hidden');
+        return;
+      }
+      const det = await window.sdr.historyGetToolCallDetail(id);
+      if (!det) {
+        box.textContent = 'Record not found.';
+      } else {
+        const lines = [
+          `tool_call_id: ${det.call.tool_call_id}`,
+          `mcp_session_id: ${det.call.mcp_session_id || '(none / stateless)'}`,
+          `permission: ${det.call.permission_decision}`,
+          `args: ${det.call.args_sanitized || '{}'}`,
+          det.call.result_preview ? `result: ${det.call.result_preview}` : '',
+          det.call.error_text ? `error: ${det.call.error_text}` : '',
+          '',
+          'events:',
+          ...(det.events || []).map((e) => `  [${e.created_at}] ${e.event_type}: ${e.message || ''}`),
+        ].filter((l) => l !== undefined);
+        box.textContent = lines.join('\n');
+      }
+      box.classList.remove('hidden');
+    });
+  });
+}
+
+async function refreshHistory() {
+  try {
+    const [ov, runs, calls] = await Promise.all([
+      window.sdr.historyOverview(),
+      window.sdr.historyListRuns(40),
+      window.sdr.historyGetToolCalls(getHistoryFilters()),
+    ]);
+    state.historyOverview = ov;
+    state.historyRuns = runs;
+    state.historyCalls = calls;
+    renderHistoryOverview();
+    renderHistoryRuns();
+    renderHistoryCalls();
+  } catch (err) {
+    $('hist-action-msg').textContent = `History load error: ${err.message}`;
+  }
+}
+
+function wireHistoryUi() {
+  $('btn-hist-refresh').addEventListener('click', refreshHistory);
+  ['hist-run-filter', 'hist-status-filter', 'hist-date-from', 'hist-date-to'].forEach((id) => {
+    $(id).addEventListener('change', refreshHistory);
+  });
+  $('hist-tool-filter').addEventListener('input', refreshHistory);
+
+  const showBrief = async () => {
+    const runId = $('hist-run-filter').value || null;
+    const res = await window.sdr.historyGenerateBrief(runId);
+    $('hist-brief-text').value = res.brief || '';
+    $('hist-brief-card').classList.remove('hidden');
+    $('hist-action-msg').textContent = `Generated recovery brief for ${res.runId || 'latest'}.`;
+  };
+  $('btn-hist-brief-alert').addEventListener('click', showBrief);
+  $('btn-close-brief').addEventListener('click', () => $('hist-brief-card').classList.add('hidden'));
+
+  $('btn-export-csv').addEventListener('click', async () => {
+    const res = await window.sdr.historyExportCsv(getHistoryFilters());
+    $('hist-action-msg').textContent = `Exported CSV (${res.rowCount} rows): ${res.filePath}`;
+    toast('CSV exported!');
+  });
+  $('btn-export-md').addEventListener('click', async () => {
+    const f = getHistoryFilters();
+    const res = await window.sdr.historyExportMarkdown({ runId: f.runId || null, filters: f });
+    $('hist-action-msg').textContent = `Exported Markdown (${res.rowCount} rows): ${res.filePath}`;
+    toast('Markdown exported!');
+  });
+  $('btn-export-full').addEventListener('click', async () => {
+    const f = getHistoryFilters();
+    const targetRun = f.runId || state.historyOverview?.activeRunId || null;
+    const [csvRes, mdRes] = await Promise.all([
+      window.sdr.historyExportCsv({ runId: targetRun || undefined }),
+      window.sdr.historyExportMarkdown({ runId: targetRun, filters: {} }),
+    ]);
+    $('hist-action-msg').textContent = `Exported session: ${csvRes.fileName} & ${mdRes.fileName}`;
+    toast('Full session exported!');
+  });
+  $('btn-export-brief').addEventListener('click', async () => {
+    const runId = $('hist-run-filter').value || null;
+    const res = await window.sdr.historyExportBrief(runId);
+    $('hist-brief-text').value = res.brief || '';
+    $('hist-brief-card').classList.remove('hidden');
+    $('hist-action-msg').textContent = `Saved recovery brief: ${res.filePath}`;
+    toast('Recovery brief exported!');
+  });
+  $('btn-hist-integrity').addEventListener('click', async () => {
+    const res = await window.sdr.historyCheckIntegrity();
+    $('hist-integrity').textContent = res.ok ? 'OK' : 'ISSUE';
+    $('hist-action-msg').textContent = `PRAGMA integrity_check: ${res.result}`;
+    toast(res.ok ? 'DB Integrity OK' : 'DB Integrity Warning!');
+  });
+  $('btn-hist-backup').addEventListener('click', async () => {
+    const res = await window.sdr.historyCreateBackup();
+    $('hist-action-msg').textContent = `Backup saved (${Math.round(res.bytes / 1024)} KB): ${res.filePath}`;
+    toast('SQLite backup created!');
+  });
+  $('btn-hist-open-dir').addEventListener('click', () => window.sdr.historyOpenExportsDir());
+  $('btn-hist-delete-run').addEventListener('click', async () => {
+    const runId = $('hist-run-filter').value;
+    if (!runId) {
+      toast('Select a run first');
+      return;
+    }
+    await window.sdr.historyDeleteRun(runId);
+    $('hist-run-filter').value = '';
+    toast(`Deleted ${runId}`);
+    refreshHistory();
+  });
+  $('btn-hist-clear-all').addEventListener('click', async () => {
+    await window.sdr.historyClearAll();
+    $('hist-run-filter').value = '';
+    $('hist-brief-card').classList.add('hidden');
+    toast('Persistent history cleared');
+    refreshHistory();
+  });
 }
 
 (async function init() {
   wireUi();
+  wireHistoryUi();
   wireEvents();
   const initial = await window.sdr.getState();
   Object.assign(state, initial);
-  renderStatus();
+  selectProviderCard(state.config?.preferredProvider === 'cloudflare' ? 'cloudflare' : 'tailscale');
   renderStats();
   renderToolCalls();
   renderPermissions();
   renderLogs();
   renderPrereqs();
+  renderHistoryOverview();
+  refreshHistory();
 
   if (!state.config?.setupComplete) {
     openWizard();

@@ -517,6 +517,133 @@ const TOOL_DEFS = [
       return { content: [{ type: 'text', text: res.stdout }] };
     },
   },
+  {
+    name: 'list_recent_runs',
+    perm: 'history_read',
+    description: 'Read-only: List recent durable Super-Desktop-Remote execution runs with status counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Max runs to return (default 20)' },
+      },
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const runs = meta.historyStore.listRecentRuns(args.limit || 20);
+      return { content: [{ type: 'text', text: JSON.stringify(runs, null, 2) }] };
+    },
+  },
+  {
+    name: 'get_run_summary',
+    perm: 'history_read',
+    description: 'Read-only: Get status summary, call counts, last call, and links for a durable run_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string', description: 'Durable run_id (omit for current active run)' },
+      },
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const summary = meta.historyStore.getRunSummary(args.run_id || null);
+      if (!summary) throw new Error(`Run not found: ${args.run_id}`);
+      return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] };
+    },
+  },
+  {
+    name: 'get_tool_call_history',
+    perm: 'history_read',
+    description: 'Read-only: Fetch chronological sanitized tool-call history from persistent SQLite storage.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string' },
+        status: { type: 'string' },
+        tool_name: { type: 'string' },
+        limit: { type: 'number' },
+        order: { type: 'string', enum: ['ASC', 'DESC'] },
+      },
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const rows = meta.historyStore.getToolCallHistory({
+        runId: args.run_id,
+        status: args.status,
+        toolName: args.tool_name,
+        limit: args.limit || 100,
+        order: args.order || 'ASC',
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
+    },
+  },
+  {
+    name: 'get_tool_call_detail',
+    perm: 'history_read',
+    description: 'Read-only: Fetch full sanitized details and lifecycle events for a specific tool_call_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool_call_id: { type: 'string' },
+      },
+      required: ['tool_call_id'],
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const detail = meta.historyStore.getToolCallDetail(args.tool_call_id);
+      if (!detail) throw new Error(`Tool call not found: ${args.tool_call_id}`);
+      return { content: [{ type: 'text', text: JSON.stringify(detail, null, 2) }] };
+    },
+  },
+  {
+    name: 'get_interrupted_operations',
+    perm: 'history_read',
+    description: 'Read-only: Find all INTERRUPTED, RUNNING, PENDING, or UNKNOWN tool calls needing verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string' },
+      },
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const rows = meta.historyStore.getInterruptedOperations(args.run_id || null);
+      return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
+    },
+  },
+  {
+    name: 'generate_recovery_brief',
+    perm: 'history_read',
+    description: 'Read-only: Build a structured recovery report for resuming safely in a new AI chat session without blindly replaying commands.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string', description: 'Optional run_id (defaults to most recent INTERRUPTED run)' },
+      },
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const res = meta.historyStore.generateRecoveryBrief(args.run_id || null);
+      return { content: [{ type: 'text', text: res.brief }] };
+    },
+  },
+  {
+    name: 'link_recovery_run',
+    perm: 'history_read',
+    description: 'Link the current durable run_id to a previous run_id in run_links for audit traceability (metadata only, never replays tools).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from_run_id: { type: 'string', description: 'Previous interrupted/completed run_id' },
+        note: { type: 'string', description: 'Short context note' },
+      },
+      required: ['from_run_id'],
+    },
+    handler: async (args, _config, meta) => {
+      if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
+      const link = meta.historyStore.linkRecoveryRun(args.from_run_id, null, args.note || 'AI-assisted recovery');
+      return { content: [{ type: 'text', text: JSON.stringify(link, null, 2) }] };
+    },
+  },
 ];
 
 function getEnabledTools(config) {
@@ -527,10 +654,27 @@ function getEnabledTools(config) {
   }));
 }
 
-async function executeTool(name, args, config) {
+async function executeTool(name, args, config, meta = {}) {
   const start = Date.now();
+  const historyStore = meta.historyStore || null;
+  const mcpSessionId = meta.mcpSessionId || null;
   const def = TOOL_DEFS.find((t) => t.name === name);
   if (!def) {
+    if (historyStore) {
+      const rec = historyStore.recordToolStart({
+        toolName: name,
+        args,
+        mcpSessionId,
+        permissionDecision: 'DENIED',
+      });
+      historyStore.recordToolFinish({
+        toolCallId: rec.toolCallId,
+        status: 'FAILED',
+        durationMs: Date.now() - start,
+        errorText: 'Unknown tool',
+        toolName: name,
+      });
+    }
     eventBus.recordToolCall({
       tool: name,
       args,
@@ -542,6 +686,21 @@ async function executeTool(name, args, config) {
   }
   if (!config.permissions[def.perm]) {
     const msg = `Permission "${def.perm}" is disabled in Super-Desktop-Remote settings.`;
+    if (historyStore) {
+      const rec = historyStore.recordToolStart({
+        toolName: name,
+        args,
+        mcpSessionId,
+        permissionDecision: 'DENIED',
+      });
+      historyStore.recordToolFinish({
+        toolCallId: rec.toolCallId,
+        status: 'CANCELLED',
+        durationMs: Date.now() - start,
+        errorText: msg,
+        toolName: name,
+      });
+    }
     eventBus.log('warn', 'permission', `Blocked ${name}: ${msg}`);
     eventBus.recordToolCall({
       tool: name,
@@ -555,28 +714,61 @@ async function executeTool(name, args, config) {
       content: [{ type: 'text', text: msg }],
     };
   }
+  let historyRec = null;
+  if (historyStore) {
+    try {
+      historyRec = historyStore.recordToolStart({
+        toolName: name,
+        args,
+        mcpSessionId,
+        permissionDecision: 'ALLOWED',
+      });
+    } catch {}
+  }
   try {
-    const result = await def.handler(args || {}, config);
+    const result = await def.handler(args || {}, config, meta);
     const previewImage = result.previewImage || null;
     const content = result.content || [];
     const textPreview = content
       .filter((c) => c.type === 'text')
       .map((c) => c.text)
       .join(' ')
-      .slice(0, 500);
+      .slice(0, 1500);
     const durationMs = Date.now() - start;
+    if (historyStore && historyRec) {
+      try {
+        historyStore.recordToolFinish({
+          toolCallId: historyRec.toolCallId,
+          status: 'SUCCESS',
+          durationMs,
+          resultPreview: textPreview || '(ok)',
+          toolName: name,
+        });
+      } catch {}
+    }
     eventBus.log('info', 'tool', `${name} completed in ${durationMs}ms`);
     eventBus.recordToolCall({
       tool: name,
       args,
       status: 'ok',
       durationMs,
-      summary: textPreview || '(ok)',
+      summary: textPreview.slice(0, 500) || '(ok)',
       previewImage,
     });
     return { content };
   } catch (err) {
     const durationMs = Date.now() - start;
+    if (historyStore && historyRec) {
+      try {
+        historyStore.recordToolFinish({
+          toolCallId: historyRec.toolCallId,
+          status: 'FAILED',
+          durationMs,
+          errorText: err.message,
+          toolName: name,
+        });
+      } catch {}
+    }
     eventBus.log('error', 'tool', `${name} failed: ${err.message}`);
     eventBus.recordToolCall({
       tool: name,

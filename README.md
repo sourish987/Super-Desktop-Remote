@@ -5,11 +5,11 @@
 <h1 align="center">Super-Desktop-Remote</h1>
 
 <p align="center">
-  Self-hosted, zero-quota Windows remote MCP server with a guided desktop UI, live tool-call inspector, native screen capture, and a permanent HTTPS endpoint.
+  Self-hosted, zero-quota Windows remote MCP server with a visual desktop dashboard, dual-tunnel connectivity, two-layer security, and a local SQLite persistent session history &amp; AI recovery engine.
 </p>
 
 <p align="center">
-  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Download-v1.0.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.0.0" /></a>
+  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Download-v1.2.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.2.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-1e293b?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-2563eb?style=for-the-badge" alt="MCP Streamable HTTP" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
@@ -17,37 +17,96 @@
 
 ---
 
-**Super-Desktop-Remote** lets cloud and mobile AI clients (**Gemini, Claude, ChatGPT, Cursor, VS Code**) securely control your Windows PC over the Model Context Protocol (MCP) — without monthly relay quotas, rented VPS instances, or custom domain purchases.
+**Super-Desktop-Remote** lets cloud and desktop AI clients connect directly to your Windows PC over the Model Context Protocol (MCP) — with **no monthly app-level tool-call quota**, no rented VPS, and full local control over every tool execution.
 
-Every core component runs locally inside a single packaged Windows application. Remote reachability uses a single, free, persistent **Tailscale Funnel** HTTPS URL (`https://<pc-name>.<tailnet>.ts.net/mcp`) configured once through the built-in setup wizard.
+## Demo Preview
+
+<p align="center">
+  <img src="assets/Super-Desktop-Remote-Demo.gif" alt="Super-Desktop-Remote Demo" width="760" />
+</p>
+
+## Why Super-Desktop-Remote?
+
+Unlike cloud-relay MCP connectors that cap monthly tool calls, everything executes locally on your Windows PC inside a single packaged Electron app.
+
+| Feature | Super-Desktop-Remote v1.2.0 |
+| :--- | :--- |
+| Monthly app-level tool-call quota | **None** |
+| Local Windows MCP Engine | Yes (embedded Node.js + Streamable HTTP) |
+| Remote Tunnel Options | **Tailscale Funnel** (Primary/Persistent) + **Cloudflare Quick Tunnel** (Temporary/Experimental) |
+| Visual Desktop Dashboard | Yes (Live Tool-Call Inspector, Logs, Guided Setup Wizard) |
+| Local Permission Toggles | **19 individual toggles** (25 total tools) |
+| Folder Sandbox | Yes (`Allowed Roots`) |
+| Live Screen Capture | Yes (returns compressed JPEG image blocks in chat) |
+| Persistent Execution History | **SQLite + WAL** (local only, zero cloud DB) |
+| AI-Assisted Session Recovery | **7 read-only Recovery MCP tools** + CSV/Markdown export |
+| License | MIT (Open Source) |
+
+## Two-Layer Security Model
+
+1. **Layer 1 — AI Client Permission:** Control which MCP tools your AI client (ChatGPT, Gemini, Claude, Cursor, VS Code) is allowed to call.
+2. **Layer 2 — Local Application Permission Gate:** Super-Desktop-Remote enforces its own 19 system-level toggles, folder sandbox (`Allowed Roots`), and PowerShell command blocklist on your Windows PC. Disabled tools are omitted from `tools/list` and blocked immediately on `tools/call`.
 
 ## Architecture
 
 ```text
-Mobile / Web AI Client (Gemini, Claude, ChatGPT)
+AI Client (ChatGPT / Gemini / Claude / Cursor / VS Code)
         │
-        ▼  HTTPS (MCP Streamable HTTP + Bearer Token)
-Tailscale Funnel (free, permanent, zero-domain)
-        │
-        ▼  Localhost (127.0.0.1:8787/mcp)
-Super-Desktop-Remote Desktop App
-  ├── Permission Gate & Folder Sandbox (Allowed Roots)
-  ├── Execution Engine (Filesystem, Shell, Processes, Clipboard, Telemetry)
-  ├── Native Screen Capture (returns JPEG image blocks directly in chat)
-  └── Live UI (Dashboard, Tool-Call Inspector, Logs, Setup Wizard)
+        ▼  HTTPS (MCP Streamable HTTP · Authorization: Bearer <token>)
+┌───────────────────────────────┐
+│   Dual Tunnel Manager         │
+│   ├── Tailscale Funnel        │  (Primary / Persistent)
+│   └── Cloudflare Quick Tunnel │  (Secondary / Temporary, JSON-only)
+└───────────────┬───────────────┘
+                ▼  Localhost (127.0.0.1:8787/mcp)
+Super-Desktop-Remote v1.2.0 (Windows Desktop App)
+  ├── Hardened Auth Gate (fail-closed crypto.timingSafeEqual, no query tokens)
+  ├── Permission Gate & Folder Sandbox (19 toggles / Allowed Roots)
+  ├── Execution Engine (FS, PowerShell, Processes, Screen Capture, Clipboard, Telemetry)
+  ├── Persistent History & Recovery Engine (SQLite + WAL, durable run_id)
+  │     ├── Crash Recovery (PENDING/RUNNING -> INTERRUPTED on restart)
+  │     ├── Redaction (secrets, tokens, clipboard & screenshots excluded)
+  │     ├── CSV / Markdown / Recovery Brief Exports
+  │     └── 7 Read-Only Recovery MCP Tools
+  └── Desktop Dashboard (Connect, Live Calls, History & Recovery, Permissions, Logs)
 ```
 
-## Highlights
+## Dual Tunnel Setup (v1.1+)
 
-- **Single Packaged Installer (`Super-Desktop-Remote-Setup-1.0.0.exe`)** — Standard NSIS setup wizard with Start Menu & Desktop shortcuts and clean uninstall via Windows Settings → Apps.
-- **Zero External Runtime Required** — Node.js, Electron UI, MCP HTTP server, clipboard bridge, and screen capture ship inside the installer.
-- **One-Path Guided Setup Wizard** — First-run 4-step wizard (`Engine → Install Bridge → Connect & Activate → Copy Permanent URL`). No temporary URLs that change on restart.
-- **Native Screen Capture in Chat** — The `capture_screen` tool returns compressed JPEG screenshots directly as MCP `image` content blocks and mirrors previews inside the Live Tool Calls tab.
-- **Live Tool-Call Inspector** — Observe every incoming LLM call in real time: tool name, JSON arguments, status (`OK` / `BLOCKED` / `ERROR`), execution time (ms), response preview, and screenshots.
-- **18 System-Level Permission Toggles** — Flip individual capabilities on or off at runtime. Disabled tools are omitted from `tools/list` and rejected immediately on `tools/call`.
-- **Default-Safe Controls** — Bearer authentication and **Allowed Roots** folder sandboxing start **ON**. Destructive tools (`delete_path`, `kill_process`, `window_focus`) start **OFF**.
+| Property | Option A — Tailscale Funnel | Option B — Cloudflare Quick Tunnel |
+| :--- | :--- | :--- |
+| Role | **Primary (Default)** | Secondary / Fallback |
+| Connection type | Persistent HTTPS | Temporary (`*.trycloudflare.com`) |
+| Account required | Free Tailscale account once | No account required (`cloudflared.exe`) |
+| URL stability | Permanent across restarts | Changes on restart |
+| SSE streams | Supported | Not supported (JSON-only mode) |
 
-## Tool Catalog
+When Cloudflare Quick Tunnel generates a new URL that differs from the previous session, the app displays a **New MCP Connector Required** alert banner with one-click copy, endpoint validation (`/health`, `initialize`, `tools/list`), and separate **ChatGPT** and **Gemini** setup guide tabs.
+
+## Persistent Session History & AI Recovery (v1.2+)
+
+Every tool execution is recorded in a local SQLite database (`%APPDATA%\super-desktop-remote\data\history\super-desktop-history.db`) using **WAL mode** and indexed durable IDs:
+
+- **Durable `run_id` (`SDR-YYYYMMDD-NNN`)** — Independent of transport-level `Mcp-Session-Id` headers.
+- **6 Tables:** `runs`, `tool_calls`, `tool_events`, `run_links`, `client_connections`, and `recovery_notes`.
+- **Crash / Restart Detection:** On startup, any tool call left in `PENDING` or `RUNNING` is automatically marked **`INTERRUPTED`**.
+- **AI-Assisted Recovery Workflow:** From a new chat session, an AI client can inspect previous runs, interrupted operations, and generate a structured recovery report — without blindly replaying interrupted commands.
+- **Privacy & Redaction:** Tokens, passwords, `Authorization` headers, and `sdr_*` secrets are redacted automatically. Clipboard contents and screenshot binaries are never stored in SQLite by default.
+- **Exports & Maintenance:** Export **CSV**, **Markdown**, **Full Session**, or **Recovery Brief** reports; run `PRAGMA integrity_check`; create safe `VACUUM INTO` backups; or delete runs / clear all history anytime.
+
+## Client Authentication Compatibility Matrix
+
+| Client / Integration | Auth Mode | Status with v1.2.0 |
+| :--- | :--- | :--- |
+| Local / Direct Streamable HTTP (Bearer header) | `Authorization: Bearer <token>` | **Supported** |
+| Codex Streamable HTTP / Cursor / VS Code | `Authorization: Bearer <token>` | **Supported** |
+| Gemini / Custom MCP Connector (header auth) | `Authorization: Bearer <token>` | **Supported** |
+| ChatGPT Custom MCP (OAuth-required flow) | OAuth 2.1 + PKCE + Discovery | **Not bundled yet** (planned) |
+| URL query-string token (`?token=...`) | Query parameter | **Removed** in v1.1+ for security |
+
+Authentication uses a **fail-closed** `crypto.timingSafeEqual` check against the Bearer header.
+
+## Tool Catalog (25 Tools / 19 Permission Toggles)
 
 | Group | Tools | Default |
 | :--- | :--- | :--- |
@@ -59,16 +118,21 @@ Super-Desktop-Remote Desktop App
 | Clipboard | `get_clipboard`, `set_clipboard` | Enabled |
 | System & Windows | `get_system_stats`, `list_windows` | Enabled |
 | Window Focus | `focus_window` | **Disabled** |
+| Persistent History & Recovery | `list_recent_runs`, `get_run_summary`, `get_tool_call_history`, `get_tool_call_detail`, `get_interrupted_operations`, `generate_recovery_brief`, `link_recovery_run` | Enabled (**read-only**, no auto-replay) |
 
-## Installation & First-Time Setup
+## Download, Integrity Verification & Windows SmartScreen
 
-1. Download **`Super-Desktop-Remote-Setup-1.0.0.exe`** from the [Releases page](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.0.0) and run the installer.
-2. Launch **Super-Desktop-Remote**. The built-in 4-step setup wizard opens automatically:
-   1. **Engine** — Confirms the bundled MCP engine and screen capture runtime are ready.
-   2. **Install Bridge** — Checks for Tailscale and provides a one-click installer if missing.
-   3. **Connect & Activate** — Opens Tailscale sign-in (free account) and activates your permanent Funnel HTTPS endpoint.
-   4. **Copy Permanent URL** — Copy your permanent `https://<pc-name>.<tailnet>.ts.net/mcp` URL and Bearer Token once into your AI client connector.
-3. Done. Your endpoint persists across app restarts and PC reboots.
+- **Official Download:** [GitHub Release v1.2.0](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.2.0)
+- **Installer Filename:** `Super-Desktop-Remote-Setup-1.2.0.exe`
+- **SHA-256 Checksum:**
+  ```text
+  EA49328554B0539AC52818E9D9C5D963634354746AD7609813C1406F62A830AA
+  ```
+- **Verify on Windows (PowerShell):**
+  ```powershell
+  Get-FileHash -Algorithm SHA256 .\Super-Desktop-Remote-Setup-1.2.0.exe
+  ```
+- **Windows SmartScreen Notice & Code-Signing Status:** Current builds are unsigned (`signAndEditExecutable: false`), so Windows SmartScreen may display an *Unknown publisher* warning. Note that a SHA-256 checksum verifies **file integrity** (it matches the official release binary), not that a file is independently audited as malware-free. Always review the source or verify the download origin.
 
 ## Building From Source
 
@@ -79,11 +143,11 @@ npm install
 npm run build
 ```
 
-The NSIS installer is output to `dist/Super-Desktop-Remote-Setup-1.0.0.exe`.
+The NSIS installer is generated under `dist/Super-Desktop-Remote-Setup-1.2.0.exe`.
 
 ## Security
 
-This software executes filesystem and PowerShell commands under the signed-in Windows user account. Keep **Require Bearer Auth Token** and **Enable Folder Sandbox** enabled whenever Funnel is active. Per-installation settings and tokens are stored outside the repository at `%APPDATA%\super-desktop-remote\config.json`.
+This software executes filesystem and PowerShell commands under your signed-in Windows user account. Keep **Require Bearer Auth Token** and **Enable Folder Sandbox** enabled whenever any tunnel is active. Per-installation settings and tokens are stored outside the repository at `%APPDATA%\super-desktop-remote\config.json`.
 
 See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 

@@ -4,8 +4,9 @@ const eventBus = require('./event-bus');
 const { getEnabledTools, executeTool } = require('./tools');
 
 class McpHttpServer {
-  constructor(configStore) {
+  constructor(configStore, historyStore = null) {
     this.configStore = configStore;
+    this.historyStore = historyStore;
     this.server = null;
     this.running = false;
     this.port = null;
@@ -35,12 +36,14 @@ class McpHttpServer {
 
   isAuthorized(req, cfg) {
     if (!cfg.requireAuth) return true;
-    const auth = req.headers['authorization'] || '';
-    const token = cfg.authToken || '';
-    if (!token) return true;
-    const urlObj = new URL(req.url, 'http://127.0.0.1');
-    const qToken = urlObj.searchParams.get('token');
-    return auth === `Bearer ${token}` || qToken === token;
+    const auth = String(req.headers['authorization'] || '');
+    const token = String(cfg.authToken || '');
+    if (!token) return false;
+    const expected = `Bearer ${token}`;
+    const aBuf = Buffer.from(auth, 'utf8');
+    const eBuf = Buffer.from(expected, 'utf8');
+    if (aBuf.length !== eBuf.length) return false;
+    return crypto.timingSafeEqual(aBuf, eBuf);
   }
 
   readJsonBody(req) {
@@ -81,6 +84,16 @@ class McpHttpServer {
     const params = msg.params || {};
 
     if (method === 'initialize') {
+      if (this.historyStore) {
+        try {
+          const clientInfo = params.clientInfo?.name || 'mcp-client';
+          this.historyStore.recordClientConnection({
+            mcpSessionId: sessionId || null,
+            clientInfo,
+            transportProvider: cfg.preferredProvider || 'local',
+          });
+        } catch {}
+      }
       return {
         jsonrpc: '2.0',
         id,
@@ -91,7 +104,7 @@ class McpHttpServer {
           },
           serverInfo: {
             name: 'super-desktop-remote',
-            version: '1.0.0',
+            version: '1.2.0',
           },
         },
       };
@@ -118,7 +131,10 @@ class McpHttpServer {
     if (method === 'tools/call') {
       const name = params.name;
       const args = params.arguments || {};
-      const result = await executeTool(name, args, cfg);
+      const result = await executeTool(name, args, cfg, {
+        historyStore: this.historyStore,
+        mcpSessionId: sessionId || null,
+      });
       return {
         jsonrpc: '2.0',
         id,
@@ -159,9 +175,11 @@ class McpHttpServer {
           this.sendJson(res, 200, {
             ok: true,
             name: 'Super-Desktop-Remote',
-            version: '1.0.0',
+            version: '1.2.0',
             toolsEnabled: getEnabledTools(liveCfg).length,
             requireAuth: liveCfg.requireAuth,
+            transport: 'streamable-http-json',
+            activeRunId: this.historyStore ? this.historyStore.getActiveRunId() : null,
           });
           return;
         }

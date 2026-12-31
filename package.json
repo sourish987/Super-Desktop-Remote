@@ -1,6 +1,6 @@
 {
   "name": "super-desktop-remote",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Self-hosted, zero-quota remote MCP desktop server with live tool-call inspector, screen capture, granular permissions, and guided tunnel setup.",
   "main": "src/main/main.js",
   "author": "Sourish",

@@ -22,6 +22,7 @@ const DEFAULT_PERMISSIONS = {
   system_stats: true,
   window_list: true,
   window_focus: false,
+  history_read: true,
 };
 
 function generateToken() {
@@ -46,7 +47,10 @@ class ConfigStore {
       allowedRoots: [defaultRoot],
       autoStartServer: true,
       setupComplete: false,
+      preferredProvider: 'tailscale',
       permanentMcpUrl: '',
+      lastCloudflareUrl: '',
+      cloudflareHistory: [],
       screenshotMaxWidth: 1280,
       screenshotQuality: 78,
       commandTimeoutMs: 30000,

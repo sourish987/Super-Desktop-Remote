@@ -3,12 +3,19 @@ node_modules/
 
 # Build output & installers
 dist/
+dist-*/
 out/
 build/
 *.exe
 *.blockmap
 *.7z
 *.nsis
+
+# Local runtime history database
+data/
+*.db
+*.db-wal
+*.db-shm
 
 # Logs
 *.log

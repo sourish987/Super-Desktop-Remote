@@ -2,12 +2,14 @@ const path = require('path');
 const { app, BrowserWindow, ipcMain, dialog, clipboard, shell } = require('electron');
 const eventBus = require('./event-bus');
 const { ConfigStore } = require('./config-store');
+const { HistoryStore } = require('./history-store');
 const McpHttpServer = require('./mcp-server');
 const TunnelManager = require('./tunnel-manager');
 const { TOOL_DEFS, captureScreenInternal } = require('./tools');
 
 let mainWindow = null;
 let configStore = null;
+let historyStore = null;
 let mcpServer = null;
 let tunnelManager = null;
 
@@ -19,11 +21,11 @@ function sendToUi(channel, payload) {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1240,
-    height: 820,
-    minWidth: 980,
-    minHeight: 680,
-    title: 'Super-Desktop-Remote',
+    width: 1280,
+    height: 850,
+    minWidth: 1020,
+    minHeight: 700,
+    title: 'Super-Desktop-Remote v1.2.0',
     backgroundColor: '#090d16',
     autoHideMenuBar: true,
     webPreferences: {
@@ -44,17 +46,22 @@ function wireEvents() {
   eventBus.on('tunnel_status', (status) => sendToUi('event:tunnel_status', status));
   eventBus.on('logs_cleared', () => sendToUi('event:logs_cleared', true));
   eventBus.on('tool_calls_cleared', () => sendToUi('event:tool_calls_cleared', true));
+  eventBus.on('prereq_progress', (p) => sendToUi('event:prereq_progress', p));
 }
 
 function registerIpc() {
   ipcMain.handle('app:getState', async () => {
     const prereqs = await tunnelManager.checkPrereqs();
     const tailscale = await tunnelManager.getTailscaleInfo();
+    const cloudflare = await tunnelManager.getCloudflareInfo();
     return {
+      version: '1.2.0',
       config: configStore.get(),
       server: mcpServer.getStatus(),
       tunnel: tunnelManager.getStatus(),
       tailscale,
+      cloudflare,
+      historyOverview: historyStore ? historyStore.getOverview() : null,
       stats: eventBus.getStats(),
       logs: eventBus.logs,
       toolCalls: eventBus.toolCalls,
@@ -132,18 +139,50 @@ function registerIpc() {
   ipcMain.handle('tailscale:install', async () => tunnelManager.installTailscale());
   ipcMain.handle('tailscale:login', async () => tunnelManager.openTailscaleLogin());
 
-  ipcMain.handle('tunnel:start', async () => {
+  ipcMain.handle('cloudflare:info', async () => tunnelManager.getCloudflareInfo());
+  ipcMain.handle('cloudflare:install', async () => tunnelManager.installCloudflared());
+
+  ipcMain.handle('tunnel:start', async (_e, provider = 'tailscale') => {
     if (!mcpServer.running) {
       await mcpServer.start();
     }
-    const status = await tunnelManager.startFunnel(mcpServer.port);
+    const cfg = configStore.get();
+    configStore.update({ preferredProvider: provider });
+
+    if (provider === 'cloudflare') {
+      const prevUrl = cfg.lastCloudflareUrl || '';
+      const status = await tunnelManager.startCloudflareQuick(
+        mcpServer.port,
+        cfg.authToken,
+        cfg.requireAuth
+      );
+      if (status.mcpUrl) {
+        const hist = Array.isArray(cfg.cloudflareHistory) ? cfg.cloudflareHistory : [];
+        const updatedHist = [status.mcpUrl, ...hist.filter((u) => u !== status.mcpUrl)].slice(0, 6);
+        configStore.update({
+          lastCloudflareUrl: status.mcpUrl,
+          cloudflareHistory: updatedHist,
+        });
+        status.urlChanged = !!prevUrl && prevUrl !== status.mcpUrl;
+        status.previousUrl = prevUrl || null;
+      }
+      return status;
+    }
+
+    const status = await tunnelManager.startTailscaleFunnel(mcpServer.port);
     if (status.mcpUrl) {
       configStore.update({ permanentMcpUrl: status.mcpUrl });
     }
     return status;
   });
 
-  ipcMain.handle('tunnel:stop', async () => tunnelManager.stop());
+  ipcMain.handle('tunnel:stop', async (_e, provider) => tunnelManager.stop(provider));
+
+  ipcMain.handle('tunnel:testEndpoint', async (_e, url) => {
+    const cfg = configStore.get();
+    const target = url || tunnelManager.getStatus().mcpUrl || mcpServer.getStatus().localUrl;
+    return tunnelManager.testMcpEndpoint(target, cfg.authToken, cfg.requireAuth);
+  });
 
   ipcMain.handle('setup:complete', async () => {
     const updated = configStore.update({ setupComplete: true });
@@ -160,19 +199,69 @@ function registerIpc() {
     await shell.openExternal(String(url));
     return true;
   });
+
+  // Persistent Session History & Recovery IPC
+  ipcMain.handle('history:overview', async () => historyStore.getOverview());
+  ipcMain.handle('history:listRuns', async (_e, limit) => historyStore.listRecentRuns(limit || 40));
+  ipcMain.handle('history:getRunSummary', async (_e, runId) => historyStore.getRunSummary(runId));
+  ipcMain.handle('history:getToolCalls', async (_e, filters) => historyStore.getToolCallHistory(filters || {}));
+  ipcMain.handle('history:getToolCallDetail', async (_e, id) => historyStore.getToolCallDetail(id));
+  ipcMain.handle('history:getInterrupted', async (_e, runId) => historyStore.getInterruptedOperations(runId || null));
+  ipcMain.handle('history:generateBrief', async (_e, runId) => historyStore.generateRecoveryBrief(runId || null));
+  ipcMain.handle('history:exportCsv', async (_e, filters) => {
+    const res = historyStore.exportCsv(filters || {});
+    eventBus.log('info', 'history', `Exported CSV (${res.rowCount} rows): ${res.fileName}`);
+    return res;
+  });
+  ipcMain.handle('history:exportMarkdown', async (_e, payload) => {
+    const res = historyStore.exportMarkdown(payload?.runId || null, payload?.filters || {});
+    eventBus.log('info', 'history', `Exported Markdown (${res.rowCount} rows): ${res.fileName}`);
+    return res;
+  });
+  ipcMain.handle('history:exportBrief', async (_e, runId) => {
+    const res = historyStore.exportRecoveryBriefFile(runId || null);
+    eventBus.log('info', 'history', `Exported Recovery Brief: ${res.fileName}`);
+    return res;
+  });
+  ipcMain.handle('history:integrity', async () => historyStore.checkIntegrity());
+  ipcMain.handle('history:backup', async () => {
+    const res = historyStore.createBackup();
+    eventBus.log('info', 'history', `SQLite backup created: ${res.fileName}`);
+    return res;
+  });
+  ipcMain.handle('history:deleteRun', async (_e, runId) => historyStore.deleteRun(runId));
+  ipcMain.handle('history:clearAll', async () => historyStore.clearAll());
+  ipcMain.handle('history:openExportsDir', async () => {
+    await shell.openPath(historyStore.exportsDir);
+    return true;
+  });
 }
 
 app.whenReady().then(async () => {
   const userDataPath = app.getPath('userData');
   configStore = new ConfigStore(userDataPath);
-  mcpServer = new McpHttpServer(configStore);
-  tunnelManager = new TunnelManager();
+  historyStore = new HistoryStore(userDataPath);
+  const recovery = historyStore.markOrphanedAsInterrupted();
+  const activeRunId = historyStore.startNewRun({
+    clientName: 'desktop-app',
+    transportProvider: configStore.get().preferredProvider || 'tailscale',
+    summary: 'Super-Desktop-Remote v1.2.0 session',
+  });
+  mcpServer = new McpHttpServer(configStore, historyStore);
+  tunnelManager = new TunnelManager(userDataPath);
 
   wireEvents();
   registerIpc();
   createWindow();
 
-  eventBus.log('info', 'app', 'Super-Desktop-Remote v1.0.0 started.');
+  eventBus.log('info', 'app', `Super-Desktop-Remote v1.2.0 started (run_id: ${activeRunId}).`);
+  if (recovery.interruptedCalls > 0 || recovery.interruptedRuns > 0) {
+    eventBus.log(
+      'warn',
+      'recovery',
+      `Crash recovery marked ${recovery.interruptedCalls} tool call(s) and ${recovery.interruptedRuns} run(s) as INTERRUPTED.`
+    );
+  }
   if (configStore.get().autoStartServer) {
     try {
       await mcpServer.start();
@@ -183,7 +272,12 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async () => {
+  if (tunnelManager) await tunnelManager.stopCloudflare();
   if (mcpServer) await mcpServer.stop();
+  if (historyStore) {
+    historyStore.finishCurrentRun('COMPLETED', 'Closed cleanly');
+    historyStore.close();
+  }
 });
 
 app.on('window-all-closed', () => {
