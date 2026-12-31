@@ -11,6 +11,23 @@ function normalizeWinPath(p) {
   return path.resolve(String(p || '')).toLowerCase();
 }
 
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(String(targetPath || ''));
+  const missingParts = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const realBase = fs.realpathSync.native(cursor);
+      return path.join(realBase, ...missingParts.reverse());
+    } catch (err) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      missingParts.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 function assertPathAllowed(targetPath, config) {
   const resolved = path.resolve(String(targetPath || ''));
   if (!config.sandboxEnabled) return resolved;
@@ -18,17 +35,23 @@ function assertPathAllowed(targetPath, config) {
   if (roots.length === 0) {
     throw new Error('Sandbox is enabled but no Allowed Roots are configured.');
   }
-  const normTarget = normalizeWinPath(resolved);
-  const ok = roots.some((root) => {
-    const normRoot = normalizeWinPath(root).replace(/\\+$/, '');
-    return normTarget === normRoot || normTarget.startsWith(normRoot + '\\');
-  });
-  if (!ok) {
+  const canonicalTarget = resolveCanonicalPath(resolved);
+  const normLexical = normalizeWinPath(resolved);
+  const normCanonical = normalizeWinPath(canonicalTarget);
+
+  const inAnyRoot = (candidate) =>
+    roots.some((root) => {
+      const canonRoot = resolveCanonicalPath(root);
+      const normRoot = normalizeWinPath(canonRoot).replace(/\\+$/, '');
+      return candidate === normRoot || candidate.startsWith(normRoot + '\\');
+    });
+
+  if (!inAnyRoot(normLexical) || !inAnyRoot(normCanonical)) {
     throw new Error(
-      `Access denied by folder sandbox: "${resolved}". Allowed roots: ${roots.join(', ')}`
+      `Access denied by folder sandbox (including symlink/junction check): "${resolved}" -> "${canonicalTarget}". Allowed roots: ${roots.join(', ')}`
     );
   }
-  return resolved;
+  return canonicalTarget;
 }
 
 function assertCommandAllowed(cmd, config) {
@@ -223,7 +246,7 @@ const TOOL_DEFS = [
       if (!raw.includes(args.old_string)) {
         throw new Error('old_string not found in file.');
       }
-      const next = raw.replace(args.old_string, args.new_string);
+      const next = raw.replace(args.old_string, () => args.new_string);
       fs.writeFileSync(file, next, 'utf8');
       return { content: [{ type: 'text', text: `Updated ${file}` }] };
     },
@@ -299,7 +322,7 @@ const TOOL_DEFS = [
   {
     name: 'run_command',
     perm: 'shell_run',
-    description: 'Execute a PowerShell command on Windows and return stdout/stderr.',
+    description: 'Execute a PowerShell command as the signed-in Windows user (NOT restricted by Folder Sandbox). Default OFF.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -318,7 +341,7 @@ const TOOL_DEFS = [
   {
     name: 'start_process',
     perm: 'proc_start',
-    description: 'Start a tracked background PowerShell process and return its PID.',
+    description: 'Start a tracked background PowerShell process and persist its PID/metadata in SQLite (NOT restricted by Folder Sandbox). Default OFF.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -327,13 +350,24 @@ const TOOL_DEFS = [
       },
       required: ['command'],
     },
-    handler: async (args, config) => {
+    handler: async (args, config, meta = {}) => {
       assertCommandAllowed(args.command, config);
       const cwd = args.cwd ? assertPathAllowed(args.cwd, config) : undefined;
       const child = spawn('powershell.exe', ['-NoProfile', '-Command', args.command], {
         cwd,
         windowsHide: true,
       });
+      let procRowId = null;
+      if (meta.historyStore && child.pid) {
+        try {
+          procRowId = meta.historyStore.recordProcessStart({
+            pid: child.pid,
+            command: args.command,
+            cwd: cwd || null,
+            toolCallId: meta.toolCallId || null,
+          });
+        } catch {}
+      }
       const rec = {
         pid: child.pid,
         command: args.command,
@@ -351,6 +385,11 @@ const TOOL_DEFS = [
       child.on('close', (code) => {
         rec.exited = true;
         rec.exitCode = code;
+        if (meta.historyStore && procRowId) {
+          try {
+            meta.historyStore.recordProcessExit({ id: procRowId, exitCode: code });
+          } catch {}
+        }
       });
       managedProcs.set(child.pid, rec);
       return { content: [{ type: 'text', text: `Started process PID ${child.pid}` }] };
@@ -405,6 +444,9 @@ const TOOL_DEFS = [
     },
     handler: async (args) => {
       const pid = Number(args.pid);
+      if (!Number.isInteger(pid) || pid <= 4 || pid === process.pid) {
+        throw new Error(`Refusing to terminate protected/invalid PID ${args.pid}.`);
+      }
       const res = await runPs(`Stop-Process -Id ${pid} -Force -ErrorAction Stop`);
       return { content: [{ type: 'text', text: `Stopped PID ${pid}. ${res.stdout}` }] };
     },
@@ -622,14 +664,14 @@ const TOOL_DEFS = [
     },
     handler: async (args, _config, meta) => {
       if (!meta.historyStore) throw new Error('Persistent history store is not initialized.');
-      const res = meta.historyStore.generateRecoveryBrief(args.run_id || null);
+      const res = meta.historyStore.generateRecoveryBrief(args.run_id || null, { saveNote: false });
       return { content: [{ type: 'text', text: res.brief }] };
     },
   },
   {
     name: 'link_recovery_run',
-    perm: 'history_read',
-    description: 'Link the current durable run_id to a previous run_id in run_links for audit traceability (metadata only, never replays tools).',
+    perm: 'history_write',
+    description: 'Write-permission required: Link the current durable run_id to an existing previous run_id in run_links for audit traceability (never replays tools).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -726,7 +768,10 @@ async function executeTool(name, args, config, meta = {}) {
     } catch {}
   }
   try {
-    const result = await def.handler(args || {}, config, meta);
+    const result = await def.handler(args || {}, config, {
+      ...meta,
+      toolCallId: historyRec ? historyRec.toolCallId : null,
+    });
     const previewImage = result.previewImage || null;
     const content = result.content || [];
     const textPreview = content

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Download-v1.2.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.2.0" /></a>
+  <a href="https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/Download-v1.3.0%20Installer%20(.exe)-0891b2?style=for-the-badge" alt="Download v1.3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-1e293b?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-2563eb?style=for-the-badge" alt="MCP Streamable HTTP" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
@@ -29,17 +29,17 @@
 
 Unlike cloud-relay MCP connectors that cap monthly tool calls, everything executes locally on your Windows PC inside a single packaged Electron app.
 
-| Feature | Super-Desktop-Remote v1.2.0 |
+| Feature | Super-Desktop-Remote v1.3.0 |
 | :--- | :--- |
 | Monthly app-level tool-call quota | **None** |
 | Local Windows MCP Engine | Yes (embedded Node.js + Streamable HTTP) |
 | Remote Tunnel Options | **Tailscale Funnel** (Primary/Persistent) + **Cloudflare Quick Tunnel** (Temporary/Experimental) |
-| Visual Desktop Dashboard | Yes (Live Tool-Call Inspector, Logs, Guided Setup Wizard) |
-| Local Permission Toggles | **19 individual toggles** (25 total tools) |
-| Folder Sandbox | Yes (`Allowed Roots`) |
+| Visual Desktop Dashboard | Yes (Live Tool-Call Inspector, Logs, Guided Setup Wizard, Custom App Icon) |
+| Local Permission Toggles | **20 individual toggles** (25 total tools; `shell_run` & `proc_start` default **OFF**) |
+| Folder Sandbox | Yes (`Allowed Roots` with canonical symlink/junction resolution) |
 | Live Screen Capture | Yes (returns compressed JPEG image blocks in chat) |
-| Persistent Execution History | **SQLite + WAL** (local only, zero cloud DB) |
-| AI-Assisted Session Recovery | **7 read-only Recovery MCP tools** + CSV/Markdown export |
+| Persistent Execution History | **SQLite + WAL** (local only, FK constraints, streaming full exports, `managed_processes`) |
+| AI-Assisted Session Recovery | **6 read-only Recovery MCP tools** (`history_read`) + separate `history_write` for lineage links |
 | License | MIT (Open Source) |
 
 ## Two-Layer Security Model
@@ -59,9 +59,9 @@ AI Client (ChatGPT / Gemini / Claude / Cursor / VS Code)
 │   └── Cloudflare Quick Tunnel │  (Secondary / Temporary, JSON-only)
 └───────────────┬───────────────┘
                 ▼  Localhost (127.0.0.1:8787/mcp)
-Super-Desktop-Remote v1.2.0 (Windows Desktop App)
+Super-Desktop-Remote v1.3.0 (Windows Desktop App)
   ├── Hardened Auth Gate (fail-closed crypto.timingSafeEqual, no query tokens)
-  ├── Permission Gate & Folder Sandbox (19 toggles / Allowed Roots)
+  ├── Permission Gate & Folder Sandbox (20 toggles / canonical Allowed Roots)
   ├── Execution Engine (FS, PowerShell, Processes, Screen Capture, Clipboard, Telemetry)
   ├── Persistent History & Recovery Engine (SQLite + WAL, durable run_id)
   │     ├── Crash Recovery (PENDING/RUNNING -> INTERRUPTED on restart)
@@ -96,7 +96,7 @@ Every tool execution is recorded in a local SQLite database (`%APPDATA%\super-de
 
 ## Client Authentication Compatibility Matrix
 
-| Client / Integration | Auth Mode | Status with v1.2.0 |
+| Client / Integration | Auth Mode | Status with v1.3.0 |
 | :--- | :--- | :--- |
 | Local / Direct Streamable HTTP (Bearer header) | `Authorization: Bearer <token>` | **Supported** |
 | Codex Streamable HTTP / Cursor / VS Code | `Authorization: Bearer <token>` | **Supported** |
@@ -106,33 +106,36 @@ Every tool execution is recorded in a local SQLite database (`%APPDATA%\super-de
 
 Authentication uses a **fail-closed** `crypto.timingSafeEqual` check against the Bearer header.
 
-## Tool Catalog (25 Tools / 19 Permission Toggles)
+## Tool Catalog (25 Tools / 20 Permission Toggles)
 
 | Group | Tools | Default |
 | :--- | :--- | :--- |
-| Filesystem | `list_directory`, `read_file`, `write_file`, `edit_block`, `create_directory`, `search_files` | Enabled (sandboxed) |
+| Filesystem | `list_directory`, `read_file`, `write_file`, `edit_block`, `create_directory`, `search_files` | Enabled (canonical sandbox + symlink/junction checks) |
 | Destructive FS | `delete_path` | **Disabled** |
-| Terminal & Processes | `run_command`, `start_process`, `read_process_output`, `list_processes` | Enabled (command blocklist active) |
-| Process Termination | `kill_process` | **Disabled** |
+| Terminal & Background Start | `run_command`, `start_process` | **Disabled** (not confined by Folder Sandbox; command blocklist active when enabled) |
+| Process Read / List | `read_process_output`, `list_processes` | Enabled |
+| Process Termination | `kill_process` | **Disabled** (blocks PID `<= 4` and self PID) |
 | Vision | `capture_screen` | Enabled |
 | Clipboard | `get_clipboard`, `set_clipboard` | Enabled |
 | System & Windows | `get_system_stats`, `list_windows` | Enabled |
 | Window Focus | `focus_window` | **Disabled** |
-| Persistent History & Recovery | `list_recent_runs`, `get_run_summary`, `get_tool_call_history`, `get_tool_call_detail`, `get_interrupted_operations`, `generate_recovery_brief`, `link_recovery_run` | Enabled (**read-only**, no auto-replay) |
+| History Read (`history_read`) | `list_recent_runs`, `get_run_summary`, `get_tool_call_history`, `get_tool_call_detail`, `get_interrupted_operations`, `generate_recovery_brief` | Enabled (**read-only** by default) |
+| History Write (`history_write`) | `link_recovery_run` | Enabled (FK-validated run links) |
 
 ## Download, Integrity Verification & Windows SmartScreen
 
-- **Official Download:** [GitHub Release v1.2.0](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.2.0)
-- **Installer Filename:** `Super-Desktop-Remote-Setup-1.2.0.exe`
+- **Official Download:** [GitHub Release v1.3.0](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.3.0)
+- **Installer Filename:** `Super-Desktop-Remote-Setup-1.3.0.exe`
+- **File Size:** `95,092,809` bytes (~90.7 MB)
 - **SHA-256 Checksum:**
   ```text
-  EA49328554B0539AC52818E9D9C5D963634354746AD7609813C1406F62A830AA
+  8D1CDA53C69996F879FE342EFDD7CFD4AAF53AF7F06BDA5EBFE7B5ABFCF9CD44
   ```
 - **Verify on Windows (PowerShell):**
   ```powershell
-  Get-FileHash -Algorithm SHA256 .\Super-Desktop-Remote-Setup-1.2.0.exe
+  Get-FileHash -Algorithm SHA256 .\Super-Desktop-Remote-Setup-1.3.0.exe
   ```
-- **Windows SmartScreen Notice & Code-Signing Status:** Current builds are unsigned (`signAndEditExecutable: false`), so Windows SmartScreen may display an *Unknown publisher* warning. Note that a SHA-256 checksum verifies **file integrity** (it matches the official release binary), not that a file is independently audited as malware-free. Always review the source or verify the download origin.
+- **Windows SmartScreen Notice & Code-Signing Status:** Current builds skip code signing (`signExecutable: false`) while still embedding the custom application icon (`assets/icon.ico`) and executable metadata, so Windows SmartScreen may display an *Unknown publisher* warning. Note that a SHA-256 checksum verifies **file integrity** (it matches the official release binary), not that a file is independently audited as malware-free. Always review the source or verify the download origin.
 
 ## Building From Source
 

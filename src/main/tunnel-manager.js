@@ -1,9 +1,18 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
 const { exec, spawn } = require('child_process');
 const eventBus = require('./event-bus');
+
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
 
 function execPromise(cmd, timeout = 12000) {
   return new Promise((resolve) => {
@@ -201,34 +210,107 @@ class TunnelManager {
     };
   }
 
-  installCloudflared() {
-    fs.mkdirSync(this.binDir, { recursive: true });
-    const url =
-      'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
-    const tmpPath = this.localCloudflared + '.download';
+  async fetchExpectedCloudflaredSha256() {
+    const apiUrl = 'https://api.github.com/repos/cloudflare/cloudflared/releases/latest';
+    const res = await httpRequestJson(
+      apiUrl,
+      'GET',
+      null,
+      { 'User-Agent': 'Super-Desktop-Remote/1.3.0', Accept: 'application/vnd.github+json' },
+      12000
+    );
+    if (res.status !== 200 || !Array.isArray(res.json?.assets)) {
+      throw new Error(`Could not fetch cloudflared release metadata (HTTP ${res.status}).`);
+    }
+    const asset = res.json.assets.find((a) => a.name === 'cloudflared-windows-amd64.exe');
+    if (!asset || !asset.browser_download_url) {
+      throw new Error('cloudflared-windows-amd64.exe not found in latest release metadata.');
+    }
+    const digestStr = String(asset.digest || '');
+    const m = digestStr.match(/^sha256:([a-f0-9]{64})$/i);
+    if (!m) {
+      throw new Error('Release metadata did not include a SHA-256 digest for cloudflared-windows-amd64.exe.');
+    }
+    return {
+      downloadUrl: asset.browser_download_url,
+      expectedSha256: m[1].toLowerCase(),
+      expectedSize: Number(asset.size || 0),
+    };
+  }
 
-    eventBus.log('info', 'cloudflare', 'Downloading cloudflared-windows-amd64.exe...');
-    eventBus.emit('prereq_progress', { id: 'cloudflared', percent: 2, status: 'Connecting...' });
+  computeFileSha256(filePath) {
+    return new Promise((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const rs = fs.createReadStream(filePath);
+      rs.on('data', (d) => hash.update(d));
+      rs.on('error', reject);
+      rs.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+    });
+  }
+
+  async installCloudflared() {
+    fs.mkdirSync(this.binDir, { recursive: true });
+    const tmpPath = this.localCloudflared + '.download';
+    eventBus.log('info', 'cloudflare', 'Fetching official cloudflared release metadata & SHA-256 digest...');
+    eventBus.emit('prereq_progress', { id: 'cloudflared', percent: 2, status: 'Checking SHA-256 metadata...' });
+
+    const { downloadUrl: initialUrl, expectedSha256, expectedSize } =
+      await this.fetchExpectedCloudflaredSha256();
+    if (expectedSize > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`Expected binary size (${expectedSize}) exceeds safety limit.`);
+    }
+
+    eventBus.log('info', 'cloudflare', `Downloading cloudflared-windows-amd64.exe (expected sha256: ${expectedSha256.slice(0, 12)}...)`);
 
     return new Promise((resolve, reject) => {
+      const failCleanup = (err) => {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+        reject(err);
+      };
+
       const downloadUrl = (targetUrl, redirects = 0) => {
-        if (redirects > 6) return reject(new Error('Too many redirects downloading cloudflared.'));
-        https
-          .get(targetUrl, { headers: { 'User-Agent': 'Super-Desktop-Remote/1.1.0' } }, (res) => {
+        if (redirects > 6) return failCleanup(new Error('Too many redirects downloading cloudflared.'));
+        let parsed;
+        try {
+          parsed = new URL(targetUrl);
+        } catch (err) {
+          return failCleanup(err);
+        }
+        if (parsed.protocol !== 'https:') {
+          return failCleanup(new Error(`Refusing insecure redirect protocol: ${parsed.protocol}`));
+        }
+        if (!ALLOWED_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return failCleanup(new Error(`Refusing redirect to untrusted host: ${parsed.hostname}`));
+        }
+
+        const req = https.get(
+          targetUrl,
+          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.3.0' }, timeout: 30000 },
+          (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
               res.resume();
               return downloadUrl(res.headers.location, redirects + 1);
             }
             if (res.statusCode !== 200) {
-              return reject(new Error(`HTTP ${res.statusCode} downloading cloudflared`));
+              res.resume();
+              return failCleanup(new Error(`HTTP ${res.statusCode} downloading cloudflared`));
             }
-            const total = Number(res.headers['content-length'] || 0);
+            const total = Number(res.headers['content-length'] || expectedSize || 0);
+            if (total > MAX_DOWNLOAD_BYTES) {
+              res.destroy();
+              return failCleanup(new Error(`Download too large (${total} bytes).`));
+            }
             let received = 0;
             const out = fs.createWriteStream(tmpPath);
             res.on('data', (chunk) => {
               received += chunk.length;
+              if (received > MAX_DOWNLOAD_BYTES) {
+                res.destroy();
+                out.destroy();
+                return failCleanup(new Error('Download exceeded maximum allowed size.'));
+              }
               if (total > 0) {
-                const pct = Math.min(99, Math.round((received / total) * 100));
+                const pct = Math.min(95, Math.round((received / total) * 95));
                 eventBus.emit('prereq_progress', {
                   id: 'cloudflared',
                   percent: pct,
@@ -238,28 +320,35 @@ class TunnelManager {
             });
             res.pipe(out);
             out.on('finish', () => {
-              out.close(() => {
-                fs.renameSync(tmpPath, this.localCloudflared);
-                eventBus.log('info', 'cloudflare', `cloudflared installed at ${this.localCloudflared}`);
-                eventBus.emit('prereq_progress', {
-                  id: 'cloudflared',
-                  percent: 100,
-                  status: 'Installed',
-                });
-                resolve({ ok: true, path: this.localCloudflared });
+              out.close(async () => {
+                try {
+                  eventBus.emit('prereq_progress', { id: 'cloudflared', percent: 97, status: 'Verifying SHA-256...' });
+                  const actualSha = await this.computeFileSha256(tmpPath);
+                  if (actualSha !== expectedSha256) {
+                    return failCleanup(
+                      new Error(`SHA-256 verification failed! Expected ${expectedSha256}, got ${actualSha}`)
+                    );
+                  }
+                  fs.renameSync(tmpPath, this.localCloudflared);
+                  eventBus.log('info', 'cloudflare', `Verified & installed cloudflared (sha256: ${actualSha.slice(0, 12)}...)`);
+                  eventBus.emit('prereq_progress', {
+                    id: 'cloudflared',
+                    percent: 100,
+                    status: 'Installed & SHA-256 Verified',
+                  });
+                  resolve({ ok: true, path: this.localCloudflared, sha256: actualSha });
+                } catch (err) {
+                  failCleanup(err);
+                }
               });
             });
-            out.on('error', (err) => {
-              try { fs.unlinkSync(tmpPath); } catch {}
-              reject(err);
-            });
-          })
-          .on('error', (err) => {
-            try { fs.unlinkSync(tmpPath); } catch {}
-            reject(err);
-          });
+            out.on('error', failCleanup);
+          }
+        );
+        req.on('timeout', () => req.destroy(new Error('cloudflared download timed out.')));
+        req.on('error', failCleanup);
       };
-      downloadUrl(url);
+      downloadUrl(initialUrl);
     });
   }
 
@@ -333,50 +422,81 @@ class TunnelManager {
     eventBus.log('info', 'cloudflare', `Starting Quick Tunnel -> http://127.0.0.1:${port}`);
 
     return new Promise((resolve, reject) => {
-      const proc = spawn(
-        cfPath,
-        ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
-        { windowsHide: true }
-      );
+      let proc;
+      try {
+        proc = spawn(
+          cfPath,
+          ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
+          { windowsHide: true }
+        );
+      } catch (err) {
+        this.cfState = 'failed';
+        this.running = false;
+        this.publicUrl = null;
+        eventBus.emit('tunnel_status', this.getStatus());
+        return reject(new Error(`Failed to spawn cloudflared: ${err.message}`));
+      }
       this.cfProc = proc;
       let resolved = false;
+      const lineBuffers = { stdout: '', stderr: '' };
 
-      const handleOutput = async (buf) => {
-        const lines = buf.toString('utf8').split(/\r?\n/);
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line) continue;
-          eventBus.log('info', 'cloudflare', line);
-          const match = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-          if (match && !this.publicUrl) {
-            this.publicUrl = match[0];
-            this.cfState = 'validating';
+      const processLine = (raw) => {
+        const line = raw.trim();
+        if (!line) return;
+        eventBus.log('info', 'cloudflare', line);
+        const match = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        if (match && !this.publicUrl) {
+          this.publicUrl = match[0];
+          this.cfState = 'validating';
+          eventBus.emit('tunnel_status', this.getStatus());
+
+          setTimeout(async () => {
+            const mcpUrl = `${this.publicUrl}/mcp`;
+            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth);
+            if (check.healthOk && check.initializeOk && check.toolsListOk) {
+              this.cfState = 'connected';
+              eventBus.log('info', 'cloudflare', `Quick Tunnel validated: ${mcpUrl} (${check.toolsCount} tools)`);
+            } else {
+              this.cfState = 'warning';
+              eventBus.log('warn', 'cloudflare', `Quick Tunnel started but validation incomplete: ${check.error}`);
+            }
             eventBus.emit('tunnel_status', this.getStatus());
-
-            // Give DNS propagation a brief moment then run external endpoint validation
-            setTimeout(async () => {
-              const mcpUrl = `${this.publicUrl}/mcp`;
-              const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth);
-              if (check.healthOk && check.initializeOk && check.toolsListOk) {
-                this.cfState = 'connected';
-                eventBus.log('info', 'cloudflare', `Quick Tunnel validated: ${mcpUrl} (${check.toolsCount} tools)`);
-              } else {
-                this.cfState = 'warning';
-                eventBus.log('warn', 'cloudflare', `Quick Tunnel started but validation incomplete: ${check.error}`);
-              }
-              eventBus.emit('tunnel_status', this.getStatus());
-              if (!resolved) {
-                resolved = true;
-                resolve(this.getStatus());
-              }
-            }, 1800);
-          }
+            if (!resolved) {
+              resolved = true;
+              resolve(this.getStatus());
+            }
+          }, 1800);
         }
       };
 
-      proc.stdout.on('data', handleOutput);
-      proc.stderr.on('data', handleOutput);
+      const makeStreamHandler = (streamName) => (buf) => {
+        lineBuffers[streamName] += buf.toString('utf8');
+        const parts = lineBuffers[streamName].split(/\r?\n/);
+        lineBuffers[streamName] = parts.pop() || '';
+        for (const line of parts) processLine(line);
+      };
+
+      proc.stdout.on('data', makeStreamHandler('stdout'));
+      proc.stderr.on('data', makeStreamHandler('stderr'));
+
+      proc.on('error', (err) => {
+        eventBus.log('error', 'cloudflare', `cloudflared process error: ${err.message}`);
+        this.cfProc = null;
+        if (this.activeProvider === 'cloudflare') {
+          this.running = false;
+          this.publicUrl = null;
+          this.cfState = 'failed';
+          eventBus.emit('tunnel_status', this.getStatus());
+        }
+        if (!resolved) {
+          resolved = true;
+          reject(new Error(`cloudflared error: ${err.message}`));
+        }
+      });
+
       proc.on('close', (code) => {
+        if (lineBuffers.stdout) processLine(lineBuffers.stdout);
+        if (lineBuffers.stderr) processLine(lineBuffers.stderr);
         eventBus.log('warn', 'cloudflare', `cloudflared exited with code ${code}`);
         this.cfProc = null;
         if (this.activeProvider === 'cloudflare') {
@@ -404,9 +524,13 @@ class TunnelManager {
 
   async stopCloudflare() {
     if (this.cfProc) {
+      const pid = this.cfProc.pid;
       try {
         this.cfProc.kill();
       } catch {}
+      if (process.platform === 'win32' && pid) {
+        await execPromise(`taskkill /PID ${Number(pid)} /T /F`, 4000);
+      }
       this.cfProc = null;
     }
     this.cfState = 'stopped';

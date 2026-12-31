@@ -24,8 +24,9 @@ function createWindow() {
     width: 1280,
     height: 850,
     minWidth: 1020,
+    icon: path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
     minHeight: 700,
-    title: 'Super-Desktop-Remote v1.2.0',
+    title: 'Super-Desktop-Remote v1.3.0',
     backgroundColor: '#090d16',
     autoHideMenuBar: true,
     webPreferences: {
@@ -55,7 +56,7 @@ function registerIpc() {
     const tailscale = await tunnelManager.getTailscaleInfo();
     const cloudflare = await tunnelManager.getCloudflareInfo();
     return {
-      version: '1.2.0',
+      version: '1.3.0',
       config: configStore.get(),
       server: mcpServer.getStatus(),
       tunnel: tunnelManager.getStatus(),
@@ -245,7 +246,7 @@ app.whenReady().then(async () => {
   const activeRunId = historyStore.startNewRun({
     clientName: 'desktop-app',
     transportProvider: configStore.get().preferredProvider || 'tailscale',
-    summary: 'Super-Desktop-Remote v1.2.0 session',
+    summary: 'Super-Desktop-Remote v1.3.0 session',
   });
   mcpServer = new McpHttpServer(configStore, historyStore);
   tunnelManager = new TunnelManager(userDataPath);
@@ -254,12 +255,12 @@ app.whenReady().then(async () => {
   registerIpc();
   createWindow();
 
-  eventBus.log('info', 'app', `Super-Desktop-Remote v1.2.0 started (run_id: ${activeRunId}).`);
-  if (recovery.interruptedCalls > 0 || recovery.interruptedRuns > 0) {
+  eventBus.log('info', 'app', `Super-Desktop-Remote v1.3.0 started (run_id: ${activeRunId}).`);
+  if (recovery.interruptedCalls > 0 || recovery.interruptedRuns > 0 || recovery.unknownProcesses > 0) {
     eventBus.log(
       'warn',
       'recovery',
-      `Crash recovery marked ${recovery.interruptedCalls} tool call(s) and ${recovery.interruptedRuns} run(s) as INTERRUPTED.`
+      `Crash recovery marked ${recovery.interruptedCalls} tool call(s), ${recovery.interruptedRuns} run(s) INTERRUPTED, and ${recovery.unknownProcesses} process(es) UNKNOWN.`
     );
   }
   if (configStore.get().autoStartServer) {
@@ -271,13 +272,25 @@ app.whenReady().then(async () => {
   }
 });
 
-app.on('before-quit', async () => {
-  if (tunnelManager) await tunnelManager.stopCloudflare();
-  if (mcpServer) await mcpServer.stop();
-  if (historyStore) {
-    historyStore.finishCurrentRun('COMPLETED', 'Closed cleanly');
-    historyStore.close();
-  }
+let isQuitting = false;
+app.on('before-quit', (event) => {
+  if (isQuitting) return;
+  event.preventDefault();
+  isQuitting = true;
+  (async () => {
+    try {
+      if (tunnelManager) await tunnelManager.stopCloudflare();
+      if (mcpServer) await mcpServer.stop();
+      if (historyStore) {
+        historyStore.finishCurrentRun('COMPLETED', 'Closed cleanly');
+        historyStore.close();
+      }
+    } catch (err) {
+      console.error('Shutdown cleanup error:', err);
+    } finally {
+      app.exit(0);
+    }
+  })();
 });
 
 app.on('window-all-closed', () => {

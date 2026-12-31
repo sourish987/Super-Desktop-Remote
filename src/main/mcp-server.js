@@ -3,6 +3,14 @@ const crypto = require('crypto');
 const eventBus = require('./event-bus');
 const { getEnabledTools, executeTool } = require('./tools');
 
+const SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+];
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+
 class McpHttpServer {
   constructor(configStore, historyStore = null) {
     this.configStore = configStore;
@@ -12,6 +20,7 @@ class McpHttpServer {
     this.port = null;
     this.host = '127.0.0.1';
     this.sessions = new Map();
+    this.maxSessions = 500;
   }
 
   getStatus() {
@@ -24,12 +33,28 @@ class McpHttpServer {
     };
   }
 
-  setCors(res) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+  isOriginAllowed(origin, cfg) {
+    if (!origin) return true; // Non-browser MCP clients omit Origin
+    try {
+      const u = new URL(origin);
+      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return true;
+      const extra = Array.isArray(cfg?.allowedOrigins) ? cfg.allowedOrigins : [];
+      return extra.includes(origin);
+    } catch {
+      return false;
+    }
+  }
+
+  setCors(req, res, cfg) {
+    const origin = req.headers['origin'];
+    if (origin && this.isOriginAllowed(origin, cfg)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Accept, Mcp-Session-Id, Last-Event-ID'
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, Last-Event-ID, MCP-Protocol-Version'
     );
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
   }
@@ -44,6 +69,23 @@ class McpHttpServer {
     const eBuf = Buffer.from(expected, 'utf8');
     if (aBuf.length !== eBuf.length) return false;
     return crypto.timingSafeEqual(aBuf, eBuf);
+  }
+
+  trackSession(sessionId, protocolVersion = DEFAULT_PROTOCOL_VERSION) {
+    if (this.sessions.size >= this.maxSessions && !this.sessions.has(sessionId)) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey) this.sessions.delete(oldestKey);
+    }
+    const now = Date.now();
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      existing.lastSeen = now;
+      if (protocolVersion) existing.protocolVersion = protocolVersion;
+      return existing;
+    }
+    const entry = { createdAt: now, lastSeen: now, protocolVersion };
+    this.sessions.set(sessionId, entry);
+    return entry;
   }
 
   readJsonBody(req) {
@@ -71,8 +113,8 @@ class McpHttpServer {
     });
   }
 
-  sendJson(res, status, obj, sessionId = null) {
-    this.setCors(res);
+  sendJson(req, res, status, obj, cfg, sessionId = null) {
+    this.setCors(req, res, cfg);
     if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(obj));
@@ -84,6 +126,18 @@ class McpHttpServer {
     const params = msg.params || {};
 
     if (method === 'initialize') {
+      const requested = params.protocolVersion || DEFAULT_PROTOCOL_VERSION;
+      if (!SUPPORTED_PROTOCOL_VERSIONS.includes(requested)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32602,
+            message: `Unsupported protocolVersion "${requested}". Supported versions: ${SUPPORTED_PROTOCOL_VERSIONS.join(', ')}`,
+          },
+        };
+      }
+      this.trackSession(sessionId, requested);
       if (this.historyStore) {
         try {
           const clientInfo = params.clientInfo?.name || 'mcp-client';
@@ -98,13 +152,13 @@ class McpHttpServer {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: params.protocolVersion || '2025-03-26',
+          protocolVersion: requested,
           capabilities: {
             tools: { listChanged: true },
           },
           serverInfo: {
             name: 'super-desktop-remote',
-            version: '1.2.0',
+            version: '1.3.0',
           },
         },
       };
@@ -160,7 +214,8 @@ class McpHttpServer {
 
     return new Promise((resolve, reject) => {
       this.server = http.createServer(async (req, res) => {
-        this.setCors(res);
+        const liveCfg = this.configStore.get();
+        this.setCors(req, res, liveCfg);
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
           res.end();
@@ -169,39 +224,50 @@ class McpHttpServer {
 
         const urlObj = new URL(req.url, `http://${this.host}:${this.port}`);
         const pathname = urlObj.pathname;
-        const liveCfg = this.configStore.get();
 
+        // Public minimal /health — never expose internal activeRunId or tool counts unauthenticated
         if (pathname === '/health') {
-          this.sendJson(res, 200, {
+          this.sendJson(req, res, 200, {
             ok: true,
             name: 'Super-Desktop-Remote',
-            version: '1.2.0',
-            toolsEnabled: getEnabledTools(liveCfg).length,
-            requireAuth: liveCfg.requireAuth,
+            version: '1.3.0',
             transport: 'streamable-http-json',
-            activeRunId: this.historyStore ? this.historyStore.getActiveRunId() : null,
-          });
+          }, liveCfg);
           return;
         }
 
         if (pathname !== '/mcp') {
-          this.sendJson(res, 404, { error: 'Not found. Use /mcp endpoint.' });
+          this.sendJson(req, res, 404, { error: 'Not found. Use /mcp endpoint.' }, liveCfg);
           return;
         }
 
         if (!this.isAuthorized(req, liveCfg)) {
           eventBus.log('warn', 'auth', `Unauthorized ${req.method} /mcp from ${req.socket.remoteAddress}`);
-          this.sendJson(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <token>.' });
+          this.sendJson(req, res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <token>.' }, liveCfg);
           return;
         }
 
-        let sessionId = req.headers['mcp-session-id'];
-        if (!sessionId) {
-          sessionId = crypto.randomUUID();
+        const incomingSessionId = req.headers['mcp-session-id']
+          ? String(req.headers['mcp-session-id']).trim()
+          : null;
+
+        if (req.method === 'DELETE') {
+          if (!incomingSessionId || !this.sessions.has(incomingSessionId)) {
+            this.sendJson(req, res, 404, { error: 'Session not found or expired.' }, liveCfg);
+            return;
+          }
+          this.sessions.delete(incomingSessionId);
+          this.sendJson(req, res, 200, { ok: true }, liveCfg, incomingSessionId);
+          return;
         }
-        this.sessions.set(sessionId, Date.now());
 
         if (req.method === 'GET') {
+          if (incomingSessionId && !this.sessions.has(incomingSessionId)) {
+            this.sendJson(req, res, 404, { error: 'Session not found or expired.' }, liveCfg);
+            return;
+          }
+          const sessionId = incomingSessionId || crypto.randomUUID();
+          this.trackSession(sessionId);
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache',
@@ -216,22 +282,36 @@ class McpHttpServer {
           return;
         }
 
-        if (req.method === 'DELETE') {
-          this.sessions.delete(sessionId);
-          this.sendJson(res, 200, { ok: true }, sessionId);
-          return;
-        }
-
         if (req.method === 'POST') {
           try {
             const body = await this.readJsonBody(req);
+            const isInitCall = !Array.isArray(body) && body && body.method === 'initialize';
+
+            if (incomingSessionId && !isInitCall && !this.sessions.has(incomingSessionId)) {
+              this.sendJson(
+                req,
+                res,
+                404,
+                {
+                  jsonrpc: '2.0',
+                  id: body && Object.prototype.hasOwnProperty.call(body, 'id') ? body.id : null,
+                  error: { code: -32001, message: 'Session not found or expired. Re-initialize.' },
+                },
+                liveCfg
+              );
+              return;
+            }
+
+            const sessionId = incomingSessionId || crypto.randomUUID();
+            this.trackSession(sessionId);
+
             if (Array.isArray(body)) {
               const out = [];
               for (const m of body) {
                 const r = await this.handleRpc(m, liveCfg, sessionId);
                 if (r) out.push(r);
               }
-              this.sendJson(res, 200, out, sessionId);
+              this.sendJson(req, res, 200, out, liveCfg, sessionId);
               return;
             }
             const reply = await this.handleRpc(body, liveCfg, sessionId);
@@ -240,19 +320,25 @@ class McpHttpServer {
               res.end();
               return;
             }
-            this.sendJson(res, 200, reply, sessionId);
+            this.sendJson(req, res, 200, reply, liveCfg, sessionId);
           } catch (err) {
             eventBus.log('error', 'mcp', `Request error: ${err.message}`);
-            this.sendJson(res, 400, {
-              jsonrpc: '2.0',
-              id: null,
-              error: { code: -32700, message: err.message },
-            });
+            this.sendJson(
+              req,
+              res,
+              400,
+              {
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32700, message: err.message },
+              },
+              liveCfg
+            );
           }
           return;
         }
 
-        this.sendJson(res, 405, { error: 'Method not allowed' });
+        this.sendJson(req, res, 405, { error: 'Method not allowed' }, liveCfg);
       });
 
       this.server.on('error', (err) => {

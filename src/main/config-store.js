@@ -11,8 +11,8 @@ const DEFAULT_PERMISSIONS = {
   fs_mkdir: true,
   fs_search: true,
   fs_delete: false,
-  shell_run: true,
-  proc_start: true,
+  shell_run: false,
+  proc_start: false,
   proc_read: true,
   proc_list: true,
   proc_kill: false,
@@ -23,6 +23,7 @@ const DEFAULT_PERMISSIONS = {
   window_list: true,
   window_focus: false,
   history_read: true,
+  history_write: true,
 };
 
 function generateToken() {
@@ -54,6 +55,7 @@ class ConfigStore {
       screenshotMaxWidth: 1280,
       screenshotQuality: 78,
       commandTimeoutMs: 30000,
+      allowedOrigins: [],
       permissions: { ...DEFAULT_PERMISSIONS },
       blockedCommandPatterns: [
         'format\\s+[a-z]:',

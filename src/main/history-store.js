@@ -43,7 +43,6 @@ function sanitizeArgs(toolName, args) {
 
 function csvEscape(v) {
   let s = String(v === null || v === undefined ? '' : v);
-  // Neutralize Excel formula injection
   if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
@@ -119,7 +118,9 @@ class HistoryStore {
         to_run_id TEXT NOT NULL,
         relation TEXT NOT NULL,
         note TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (from_run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+        FOREIGN KEY (to_run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
 
       CREATE TABLE IF NOT EXISTS client_connections (
@@ -140,13 +141,57 @@ class HistoryStore {
         FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS managed_processes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pid INTEGER NOT NULL,
+        run_id TEXT NOT NULL,
+        tool_call_id TEXT,
+        command_sanitized TEXT,
+        cwd TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        exit_code INTEGER,
+        status TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_tc_run ON tool_calls(run_id);
       CREATE INDEX IF NOT EXISTS idx_tc_status ON tool_calls(status);
       CREATE INDEX IF NOT EXISTS idx_tc_tool ON tool_calls(tool_name);
       CREATE INDEX IF NOT EXISTS idx_tc_started ON tool_calls(started_at);
       CREATE INDEX IF NOT EXISTS idx_ev_run ON tool_events(run_id);
       CREATE INDEX IF NOT EXISTS idx_ev_tc ON tool_events(tool_call_id);
+      CREATE INDEX IF NOT EXISTS idx_mp_run ON managed_processes(run_id);
+      CREATE INDEX IF NOT EXISTS idx_mp_pid ON managed_processes(pid);
     `);
+
+    // Migrate legacy run_links table without foreign keys (from v1.2.0)
+    try {
+      const fks = this.db.prepare(`PRAGMA foreign_key_list('run_links')`).all();
+      if (!fks || fks.length < 2) {
+        this.db.exec(`
+          CREATE TABLE run_links_new (
+            link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_run_id TEXT NOT NULL,
+            to_run_id TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            note TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (from_run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+            FOREIGN KEY (to_run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+          );
+          INSERT INTO run_links_new (link_id, from_run_id, to_run_id, relation, note, created_at)
+            SELECT rl.link_id, rl.from_run_id, rl.to_run_id, rl.relation, rl.note, rl.created_at
+            FROM run_links rl
+            WHERE EXISTS (SELECT 1 FROM runs r WHERE r.run_id = rl.from_run_id)
+              AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = rl.to_run_id);
+          DROP TABLE run_links;
+          ALTER TABLE run_links_new RENAME TO run_links;
+        `);
+      }
+    } catch {
+      // Safe to continue if table was freshly created
+    }
   }
 
   markOrphanedAsInterrupted() {
@@ -169,6 +214,10 @@ class HistoryStore {
       }
     }
 
+    const procRes = this.db
+      .prepare(`UPDATE managed_processes SET status = 'UNKNOWN', ended_at = COALESCE(ended_at, ?) WHERE status = 'RUNNING'`)
+      .run(now);
+
     const runRes = this.db
       .prepare(`UPDATE runs SET status = 'INTERRUPTED', ended_at = COALESCE(ended_at, ?) WHERE status = 'RUNNING'`)
       .run(now);
@@ -176,6 +225,7 @@ class HistoryStore {
     return {
       interruptedCalls: orphaned.length,
       interruptedRuns: Number(runRes.changes || 0),
+      unknownProcesses: Number(procRes.changes || 0),
     };
   }
 
@@ -251,9 +301,42 @@ class HistoryStore {
       .run(runId, mcpSessionId || null, String(clientInfo), String(transportProvider), now, now);
   }
 
+  recordProcessStart({ pid, command, cwd = null, toolCallId = null }) {
+    const runId = this.getActiveRunId();
+    const now = new Date().toISOString();
+    const safeCmd = redactString(command || '', 600);
+    const res = this.db
+      .prepare(
+        `INSERT INTO managed_processes (pid, run_id, tool_call_id, command_sanitized, cwd, started_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'RUNNING')`
+      )
+      .run(Number(pid), runId, toolCallId || null, safeCmd, cwd || null, now);
+    return Number(res.lastInsertRowid);
+  }
+
+  recordProcessExit({ id, exitCode = null }) {
+    if (!id) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE managed_processes SET status = 'EXITED', ended_at = ?, exit_code = ? WHERE id = ?`)
+      .run(now, exitCode === null || exitCode === undefined ? null : Number(exitCode), Number(id));
+  }
+
+  getRecentProcesses(runId = null, limit = 30) {
+    const lim = Math.max(1, Math.min(200, Number(limit || 30)));
+    if (runId) {
+      return this.db
+        .prepare(`SELECT * FROM managed_processes WHERE run_id = ? ORDER BY started_at DESC, id DESC LIMIT ?`)
+        .all(runId, lim);
+    }
+    return this.db
+      .prepare(`SELECT * FROM managed_processes ORDER BY started_at DESC, id DESC LIMIT ?`)
+      .all(lim);
+  }
+
   recordToolStart({ toolName, args, mcpSessionId = null, permissionDecision = 'ALLOWED' }) {
     const runId = this.getActiveRunId();
-    const toolCallId = `TC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const toolCallId = `TC-${crypto.randomUUID()}`;
     const now = new Date().toISOString();
     const sanitized = JSON.stringify(sanitizeArgs(toolName, args));
     const initialStatus = permissionDecision === 'DENIED' ? 'CANCELLED' : 'RUNNING';
@@ -332,9 +415,7 @@ class HistoryStore {
     const run = this.db.prepare(`SELECT * FROM runs WHERE run_id = ?`).get(target);
     if (!run) return null;
     const counts = this.db
-      .prepare(
-        `SELECT status, COUNT(*) AS cnt FROM tool_calls WHERE run_id = ? GROUP BY status`
-      )
+      .prepare(`SELECT status, COUNT(*) AS cnt FROM tool_calls WHERE run_id = ? GROUP BY status`)
       .all(target);
     const byStatus = {};
     let total = 0;
@@ -343,15 +424,16 @@ class HistoryStore {
       total += c.cnt;
     }
     const lastCall = this.db
-      .prepare(`SELECT tool_call_id, tool_name, status, started_at, ended_at FROM tool_calls WHERE run_id = ? ORDER BY started_at DESC LIMIT 1`)
+      .prepare(`SELECT tool_call_id, tool_name, status, started_at, ended_at FROM tool_calls WHERE run_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`)
       .get(target);
     const links = this.db
       .prepare(`SELECT * FROM run_links WHERE from_run_id = ? OR to_run_id = ? ORDER BY created_at DESC`)
       .all(target, target);
-    return { run, totalCalls: total, byStatus, lastCall: lastCall || null, links };
+    const processes = this.getRecentProcesses(target, 15);
+    return { run, totalCalls: total, byStatus, lastCall: lastCall || null, links, processes };
   }
 
-  getToolCallHistory(filters = {}) {
+  buildWhere(filters = {}) {
     const clauses = [];
     const params = [];
     if (filters.runId) {
@@ -374,13 +456,18 @@ class HistoryStore {
       clauses.push('started_at <= ?');
       params.push(`${filters.dateTo}T23:59:59.999Z`);
     }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+  }
+
+  getToolCallHistory(filters = {}) {
+    const { where, params } = this.buildWhere(filters);
     const limit = Math.max(1, Math.min(1000, Number(filters.limit || 200)));
+    const offset = Math.max(0, Number(filters.offset || 0));
     const order = filters.order === 'ASC' ? 'ASC' : 'DESC';
-    params.push(limit);
+    params.push(limit, offset);
 
     return this.db
-      .prepare(`SELECT * FROM tool_calls ${where} ORDER BY started_at ${order} LIMIT ?`)
+      .prepare(`SELECT * FROM tool_calls ${where} ORDER BY started_at ${order}, rowid ${order} LIMIT ? OFFSET ?`)
       .all(...params);
   }
 
@@ -397,19 +484,27 @@ class HistoryStore {
     if (runId) {
       return this.db
         .prepare(
-          `SELECT * FROM tool_calls WHERE run_id = ? AND status IN ('INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN') ORDER BY started_at ASC`
+          `SELECT * FROM tool_calls WHERE run_id = ? AND status IN ('INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN') ORDER BY started_at ASC, rowid ASC`
         )
         .all(runId);
     }
     return this.db
       .prepare(
-        `SELECT * FROM tool_calls WHERE status IN ('INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN') ORDER BY started_at DESC LIMIT 100`
+        `SELECT * FROM tool_calls WHERE status IN ('INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN') ORDER BY started_at DESC, rowid DESC LIMIT 200`
       )
       .all();
   }
 
   linkRecoveryRun(fromRunId, toRunId = null, note = '') {
     const targetTo = toRunId || this.getActiveRunId();
+    const fromExists = this.db.prepare(`SELECT 1 FROM runs WHERE run_id = ?`).get(String(fromRunId));
+    if (!fromExists) {
+      throw new Error(`Cannot link recovery run: from_run_id "${fromRunId}" does not exist.`);
+    }
+    const toExists = this.db.prepare(`SELECT 1 FROM runs WHERE run_id = ?`).get(String(targetTo));
+    if (!toExists) {
+      throw new Error(`Cannot link recovery run: to_run_id "${targetTo}" does not exist.`);
+    }
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
@@ -420,11 +515,12 @@ class HistoryStore {
     return { linkId: Number(res.lastInsertRowid), fromRunId, toRunId: targetTo, relation: 'RECOVERED_FROM', createdAt: now };
   }
 
-  generateRecoveryBrief(runId = null) {
+  generateRecoveryBrief(runId = null, opts = {}) {
+    const saveNote = !!opts.saveNote; // Read-only by default
     let targetId = runId;
     if (!targetId) {
       const latestInterrupted = this.db
-        .prepare(`SELECT run_id FROM runs WHERE status = 'INTERRUPTED' ORDER BY started_at DESC LIMIT 1`)
+        .prepare(`SELECT run_id FROM runs WHERE status = 'INTERRUPTED' ORDER BY started_at DESC, rowid DESC LIMIT 1`)
         .get();
       targetId = latestInterrupted ? latestInterrupted.run_id : this.currentRunId;
     }
@@ -432,32 +528,44 @@ class HistoryStore {
     if (!summary) {
       return { runId: null, brief: 'No matching run found in persistent history.' };
     }
-    const calls = this.getToolCallHistory({ runId: targetId, order: 'ASC', limit: 300 });
-    const completed = calls.filter((c) => c.status === 'SUCCESS');
-    const incomplete = calls.filter((c) => ['INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN'].includes(c.status));
-    const failed = calls.filter((c) => c.status === 'FAILED');
-    const lastConfirmed = completed.length ? completed[completed.length - 1] : null;
-    const lastAny = calls.length ? calls[calls.length - 1] : null;
+
+    // Query actual LATEST records directly in SQL — immune to 300-call truncation
+    const completedLatest = this.db
+      .prepare(`SELECT tool_name, started_at, tool_call_id FROM tool_calls WHERE run_id = ? AND status = 'SUCCESS' ORDER BY started_at DESC, rowid DESC LIMIT 20`)
+      .all(targetId)
+      .reverse();
+    const incomplete = this.db
+      .prepare(`SELECT tool_name, status, started_at, tool_call_id FROM tool_calls WHERE run_id = ? AND status IN ('INTERRUPTED','RUNNING','PENDING','UNKNOWN') ORDER BY started_at DESC, rowid DESC LIMIT 50`)
+      .all(targetId)
+      .reverse();
+    const failedLatest = this.db
+      .prepare(`SELECT tool_name, started_at, error_text FROM tool_calls WHERE run_id = ? AND status = 'FAILED' ORDER BY started_at DESC, rowid DESC LIMIT 10`)
+      .all(targetId)
+      .reverse();
+    const lastConfirmed = completedLatest.length ? completedLatest[completedLatest.length - 1] : null;
+    const lastAny = summary.lastCall;
+    const procs = this.getRecentProcesses(targetId, 10);
 
     const lines = [
       'RECOVERY REPORT',
       '',
       `Previous Run: ${summary.run.run_id}`,
       `Status: ${summary.run.status}`,
+      `Total Tool Calls Recorded: ${summary.totalCalls}`,
       `Started: ${summary.run.started_at}`,
       summary.run.ended_at ? `Ended: ${summary.run.ended_at}` : 'Ended: (not cleanly recorded)',
       '',
-      'Completed Operations:',
+      `Completed Operations (latest ${completedLatest.length}):`,
     ];
-    if (completed.length) {
-      completed.slice(-20).forEach((c, i) => {
+    if (completedLatest.length) {
+      completedLatest.forEach((c, i) => {
         lines.push(`${i + 1}. ${c.tool_name} — SUCCESS (${c.started_at})`);
       });
     } else {
       lines.push('(none)');
     }
 
-    lines.push('', 'Incomplete / Interrupted Operations:');
+    lines.push('', `Incomplete / Interrupted Operations (${incomplete.length} shown):`);
     if (incomplete.length) {
       incomplete.forEach((c, i) => {
         lines.push(`${i + 1}. ${c.tool_name} — ${c.status} (${c.started_at}) [${c.tool_call_id}]`);
@@ -466,10 +574,17 @@ class HistoryStore {
       lines.push('(none)');
     }
 
-    if (failed.length) {
-      lines.push('', 'Failed Operations:');
-      failed.slice(-10).forEach((c, i) => {
+    if (failedLatest.length) {
+      lines.push('', `Failed Operations (latest ${failedLatest.length}):`);
+      failedLatest.forEach((c, i) => {
         lines.push(`${i + 1}. ${c.tool_name} — FAILED: ${redactString(c.error_text || '', 200)}`);
+      });
+    }
+
+    if (procs.length) {
+      lines.push('', 'Tracked Background Processes:');
+      procs.forEach((p) => {
+        lines.push(`- PID ${p.pid} | ${p.status} | ${redactString(p.command_sanitized || '', 120)}`);
       });
     }
 
@@ -493,86 +608,135 @@ class HistoryStore {
     );
 
     const brief = lines.join('\n');
-    this.db
-      .prepare(`INSERT INTO recovery_notes (run_id, brief_markdown, created_at) VALUES (?, ?, ?)`)
-      .run(targetId, brief, new Date().toISOString());
+    if (saveNote) {
+      this.db
+        .prepare(`INSERT INTO recovery_notes (run_id, brief_markdown, created_at) VALUES (?, ?, ?)`)
+        .run(targetId, brief, new Date().toISOString());
+    }
 
-    return { runId: targetId, status: summary.run.status, interruptedCount: incomplete.length, brief };
+    return {
+      runId: targetId,
+      status: summary.run.status,
+      totalCalls: summary.totalCalls,
+      interruptedCount: incomplete.length,
+      brief,
+      savedNote: saveNote,
+    };
   }
 
   exportCsv(filters = {}) {
-    const rows = this.getToolCallHistory({ ...filters, order: 'ASC', limit: 1000 });
-    const header = 'timestamp,run_id,tool_call_id,tool_name,status,duration_ms,permission,result,error';
-    const body = rows.map((r) =>
-      [
-        csvEscape(r.started_at),
-        csvEscape(r.run_id),
-        csvEscape(r.tool_call_id),
-        csvEscape(r.tool_name),
-        csvEscape(r.status),
-        csvEscape(r.duration_ms ?? ''),
-        csvEscape(r.permission_decision),
-        csvEscape(redactString(r.result_preview || '', 400).replace(/\r?\n/g, ' ')),
-        csvEscape(redactString(r.error_text || '', 300).replace(/\r?\n/g, ' ')),
-      ].join(',')
-    );
-    const csv = [header, ...body].join('\n');
     const name = `sdr-history-${filters.runId || 'all'}-${Date.now()}.csv`;
     const filePath = path.join(this.exportsDir, name);
-    fs.writeFileSync(filePath, csv, 'utf8');
-    return { filePath, fileName: name, rowCount: rows.length };
+    const fd = fs.openSync(filePath, 'w');
+    let rowCount = 0;
+    try {
+      fs.writeSync(fd, 'timestamp,run_id,tool_call_id,tool_name,status,duration_ms,permission,result,error\n');
+      const { where, params } = this.buildWhere(filters);
+      const stmt = this.db.prepare(`SELECT * FROM tool_calls ${where} ORDER BY started_at ASC, rowid ASC LIMIT ? OFFSET ?`);
+      const pageSize = 500;
+      let offset = 0;
+      while (true) {
+        const batch = stmt.all(...params, pageSize, offset);
+        if (!batch.length) break;
+        const chunk = batch
+          .map((r) =>
+            [
+              csvEscape(r.started_at),
+              csvEscape(r.run_id),
+              csvEscape(r.tool_call_id),
+              csvEscape(r.tool_name),
+              csvEscape(r.status),
+              csvEscape(r.duration_ms ?? ''),
+              csvEscape(r.permission_decision),
+              csvEscape(redactString(r.result_preview || '', 400).replace(/\r?\n/g, ' ')),
+              csvEscape(redactString(r.error_text || '', 300).replace(/\r?\n/g, ' ')),
+            ].join(',')
+          )
+          .join('\n');
+        fs.writeSync(fd, chunk + '\n');
+        rowCount += batch.length;
+        offset += batch.length;
+        if (batch.length < pageSize) break;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { filePath, fileName: name, rowCount };
   }
 
   exportMarkdown(runId = null, filters = {}) {
-    const targetId = runId || this.currentRunId;
+    const targetId = runId || filters.runId || null;
     const summary = targetId ? this.getRunSummary(targetId) : null;
-    const rows = this.getToolCallHistory({ ...filters, runId: targetId || filters.runId, order: 'ASC', limit: 1000 });
-    const incomplete = rows.filter((c) => ['INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN'].includes(c.status));
-    const completed = rows.filter((c) => c.status === 'SUCCESS');
-    const lastOk = completed.length ? completed[completed.length - 1] : null;
-
-    const md = [
-      '# Super-Desktop-Remote Execution Report',
-      '',
-      `Run ID: ${targetId || 'ALL'}`,
-      `Date: ${new Date().toISOString().slice(0, 10)}`,
-      `Status: ${summary ? summary.run.status : 'FILTERED'}`,
-      '',
-      '## Execution Timeline',
-      '',
-    ];
-    for (const r of rows) {
-      md.push(`### ${r.started_at}`);
-      md.push(`- Tool: \`${r.tool_name}\``);
-      md.push(`- Status: **${r.status}**`);
-      md.push(`- Duration: ${r.duration_ms ?? 0} ms`);
-      md.push(`- Permission: ${r.permission_decision}`);
-      if (r.error_text) md.push(`- Error: ${redactString(r.error_text, 400)}`);
-      md.push('');
-    }
-    md.push('## Recovery Information', '');
-    md.push(`Last confirmed operation: ${lastOk ? lastOk.tool_name : 'none'}`);
-    md.push('');
-    md.push('Pending verification:');
-    if (incomplete.length) {
-      for (const c of incomplete) md.push(`- ${c.tool_name} (${c.status})`);
-    } else {
-      md.push('- None');
-    }
-    md.push('', '## Recovery Instructions', '');
-    md.push('Inspect the current system/process/file state before continuing.');
-    md.push('Do not blindly replay interrupted operations.');
-    md.push('');
-
-    const content = md.join('\n');
     const name = `sdr-report-${targetId || 'all'}-${Date.now()}.md`;
     const filePath = path.join(this.exportsDir, name);
-    fs.writeFileSync(filePath, content, 'utf8');
-    return { filePath, fileName: name, rowCount: rows.length };
+    const fd = fs.openSync(filePath, 'w');
+    let rowCount = 0;
+    let lastOk = null;
+    const incompleteSample = [];
+    try {
+      const header = [
+        '# Super-Desktop-Remote Execution Report',
+        '',
+        `Run ID: ${targetId || 'ALL'}`,
+        `Date: ${new Date().toISOString().slice(0, 10)}`,
+        `Status: ${summary ? summary.run.status : 'FILTERED'}`,
+        '',
+        '## Execution Timeline',
+        '',
+      ].join('\n');
+      fs.writeSync(fd, header + '\n');
+
+      const { where, params } = this.buildWhere({ ...filters, runId: targetId || undefined });
+      const stmt = this.db.prepare(`SELECT * FROM tool_calls ${where} ORDER BY started_at ASC, rowid ASC LIMIT ? OFFSET ?`);
+      const pageSize = 500;
+      let offset = 0;
+      while (true) {
+        const batch = stmt.all(...params, pageSize, offset);
+        if (!batch.length) break;
+        const lines = [];
+        for (const r of batch) {
+          lines.push(`### ${r.started_at}`);
+          lines.push(`- Tool: \`${r.tool_name}\``);
+          lines.push(`- Status: **${r.status}**`);
+          lines.push(`- Duration: ${r.duration_ms ?? 0} ms`);
+          lines.push(`- Permission: ${r.permission_decision}`);
+          if (r.error_text) lines.push(`- Error: ${redactString(r.error_text, 400)}`);
+          lines.push('');
+          if (r.status === 'SUCCESS') lastOk = r.tool_name;
+          if (['INTERRUPTED', 'RUNNING', 'PENDING', 'UNKNOWN'].includes(r.status) && incompleteSample.length < 50) {
+            incompleteSample.push(`${r.tool_name} (${r.status})`);
+          }
+        }
+        fs.writeSync(fd, lines.join('\n') + '\n');
+        rowCount += batch.length;
+        offset += batch.length;
+        if (batch.length < pageSize) break;
+      }
+
+      const footer = [
+        '## Recovery Information',
+        '',
+        `Total exported operations: ${rowCount}`,
+        `Last confirmed operation: ${lastOk || 'none'}`,
+        '',
+        'Pending verification:',
+        ...(incompleteSample.length ? incompleteSample.map((s) => `- ${s}`) : ['- None']),
+        '',
+        '## Recovery Instructions',
+        '',
+        'Inspect the current system/process/file state before continuing.',
+        'Do not blindly replay interrupted operations.',
+        '',
+      ].join('\n');
+      fs.writeSync(fd, footer);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { filePath, fileName: name, rowCount };
   }
 
   exportRecoveryBriefFile(runId = null) {
-    const res = this.generateRecoveryBrief(runId);
+    const res = this.generateRecoveryBrief(runId, { saveNote: true });
     const name = `sdr-recovery-${res.runId || 'latest'}-${Date.now()}.md`;
     const filePath = path.join(this.exportsDir, name);
     fs.writeFileSync(filePath, res.brief, 'utf8');
@@ -595,7 +759,6 @@ class HistoryStore {
   }
 
   deleteRun(runId) {
-    this.db.prepare(`DELETE FROM run_links WHERE from_run_id = ? OR to_run_id = ?`).run(runId, runId);
     const res = this.db.prepare(`DELETE FROM runs WHERE run_id = ?`).run(runId);
     if (this.currentRunId === runId) this.currentRunId = null;
     return { deleted: Number(res.changes || 0) };
@@ -605,6 +768,7 @@ class HistoryStore {
     this.db.exec(`
       DELETE FROM tool_events;
       DELETE FROM tool_calls;
+      DELETE FROM managed_processes;
       DELETE FROM recovery_notes;
       DELETE FROM run_links;
       DELETE FROM client_connections;

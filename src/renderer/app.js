@@ -1,5 +1,5 @@
 const state = {
-  version: '1.2.0',
+  version: '1.3.0',
   config: null,
   server: null,
   tunnel: null,
@@ -37,6 +37,7 @@ const PERM_LABELS = {
   window_list: ['List Open Windows', 'Enumerate titled desktop windows'],
   window_focus: ['Focus Desktop Window', 'Bring a window to foreground'],
   history_read: ['Read Session History & Recovery', 'Allow read-only AI access to SQLite run logs & recovery briefs'],
+  history_write: ['Link Recovery Runs (History Write)', 'Allow AI to record recovery lineage links between runs in SQLite'],
 };
 
 const TAB_TITLES = {
@@ -888,12 +889,18 @@ function wireHistoryUi() {
       toast('Select a run first');
       return;
     }
+    if (!window.confirm(`Permanently delete run "${runId}" and all its tool calls from SQLite?`)) {
+      return;
+    }
     await window.sdr.historyDeleteRun(runId);
     $('hist-run-filter').value = '';
     toast(`Deleted ${runId}`);
     refreshHistory();
   });
   $('btn-hist-clear-all').addEventListener('click', async () => {
+    if (!window.confirm('Permanently delete ALL runs, tool calls, events, and recovery notes from SQLite? This cannot be undone.')) {
+      return;
+    }
     await window.sdr.historyClearAll();
     $('hist-run-filter').value = '';
     $('hist-brief-card').classList.add('hidden');
