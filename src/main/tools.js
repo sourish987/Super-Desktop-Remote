@@ -1,0 +1,600 @@
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { exec, spawn } = require('child_process');
+const { desktopCapturer, clipboard, screen } = require('electron');
+const eventBus = require('./event-bus');
+
+const managedProcs = new Map();
+
+function normalizeWinPath(p) {
+  return path.resolve(String(p || '')).toLowerCase();
+}
+
+function assertPathAllowed(targetPath, config) {
+  const resolved = path.resolve(String(targetPath || ''));
+  if (!config.sandboxEnabled) return resolved;
+  const roots = Array.isArray(config.allowedRoots) ? config.allowedRoots : [];
+  if (roots.length === 0) {
+    throw new Error('Sandbox is enabled but no Allowed Roots are configured.');
+  }
+  const normTarget = normalizeWinPath(resolved);
+  const ok = roots.some((root) => {
+    const normRoot = normalizeWinPath(root).replace(/\\+$/, '');
+    return normTarget === normRoot || normTarget.startsWith(normRoot + '\\');
+  });
+  if (!ok) {
+    throw new Error(
+      `Access denied by folder sandbox: "${resolved}". Allowed roots: ${roots.join(', ')}`
+    );
+  }
+  return resolved;
+}
+
+function assertCommandAllowed(cmd, config) {
+  const patterns = config.blockedCommandPatterns || [];
+  for (const raw of patterns) {
+    try {
+      const re = new RegExp(raw, 'i');
+      if (re.test(cmd)) {
+        throw new Error(`Command blocked by safety policy (matched /${raw}/i).`);
+      }
+    } catch (err) {
+      if (err.message.startsWith('Command blocked')) throw err;
+    }
+  }
+}
+
+function runPs(command, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    exec(
+      command,
+      {
+        shell: 'powershell.exe',
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (err && err.killed) {
+          return reject(new Error(`Command timed out after ${timeoutMs}ms`));
+        }
+        resolve({
+          exitCode: err ? err.code || 1 : 0,
+          stdout: (stdout || '').trim(),
+          stderr: (stderr || '').trim(),
+        });
+      }
+    );
+  });
+}
+
+async function captureScreenInternal(config, opts = {}) {
+  const displays = screen.getAllDisplays();
+  const displayIdx = Math.max(0, Math.min(displays.length - 1, (opts.monitor || 1) - 1));
+  const targetDisplay = displays[displayIdx] || screen.getPrimaryDisplay();
+  const maxW = Math.max(640, Math.min(1920, Number(opts.maxWidth || config.screenshotMaxWidth || 1280)));
+  const ratio = targetDisplay.size.height / Math.max(1, targetDisplay.size.width);
+  const thumbW = Math.min(maxW, targetDisplay.size.width);
+  const thumbH = Math.round(thumbW * ratio);
+  const quality = Math.max(35, Math.min(95, Number(opts.quality || config.screenshotQuality || 78)));
+
+  const types = opts.windowTitle ? ['window'] : ['screen'];
+  const sources = await desktopCapturer.getSources({
+    types,
+    thumbnailSize: { width: thumbW, height: thumbH },
+  });
+
+  if (!sources.length) throw new Error('No screen/window capture sources found.');
+
+  let chosen = sources[0];
+  if (opts.windowTitle) {
+    const q = String(opts.windowTitle).toLowerCase();
+    chosen = sources.find((s) => s.name.toLowerCase().includes(q)) || sources[0];
+  } else if (sources[displayIdx]) {
+    chosen = sources[displayIdx];
+  }
+
+  const jpegBuf = chosen.thumbnail.toJPEG(quality);
+  const base64 = jpegBuf.toString('base64');
+  const size = chosen.thumbnail.getSize();
+  return {
+    name: chosen.name,
+    width: size.width,
+    height: size.height,
+    bytes: jpegBuf.length,
+    mimeType: 'image/jpeg',
+    base64,
+    dataUrl: `data:image/jpeg;base64,${base64}`,
+  };
+}
+
+const TOOL_DEFS = [
+  {
+    name: 'list_directory',
+    perm: 'fs_list',
+    description: 'List files and subdirectories inside a local Windows path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Absolute directory path' },
+        depth: { type: 'number', description: 'Recursion depth (1-3, default 1)' },
+      },
+      required: ['path'],
+    },
+    handler: async (args, config) => {
+      const dir = assertPathAllowed(args.path, config);
+      const maxDepth = Math.max(1, Math.min(3, Number(args.depth || 1)));
+      const lines = [];
+      const walk = (curr, rel, d) => {
+        if (lines.length > 400) return;
+        const entries = fs.readdirSync(curr, { withFileTypes: true });
+        for (const e of entries) {
+          const r = rel ? `${rel}/${e.name}` : e.name;
+          lines.push(`${e.isDirectory() ? '[DIR]' : '[FILE]'} ${r}`);
+          if (e.isDirectory() && d < maxDepth && e.name !== 'node_modules' && e.name !== '.git') {
+            try {
+              walk(path.join(curr, e.name), r, d + 1);
+            } catch {
+              lines.push(`[DENIED] ${r}`);
+            }
+          }
+          if (lines.length > 400) break;
+        }
+      };
+      walk(dir, '', 1);
+      return { content: [{ type: 'text', text: lines.join('\n') || '(empty directory)' }] };
+    },
+  },
+  {
+    name: 'read_file',
+    perm: 'fs_read',
+    description: 'Read text contents from a local file with optional line offset and length.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        offset: { type: 'number', description: '0-based start line' },
+        length: { type: 'number', description: 'Max lines (default 400)' },
+      },
+      required: ['path'],
+    },
+    handler: async (args, config) => {
+      const file = assertPathAllowed(args.path, config);
+      const text = fs.readFileSync(file, 'utf8');
+      const allLines = text.split(/\r?\n/);
+      const offset = Math.max(0, Number(args.offset || 0));
+      const length = Math.max(1, Math.min(2000, Number(args.length || 400)));
+      const slice = allLines.slice(offset, offset + length).join('\n');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `[Lines ${offset}-${Math.min(allLines.length, offset + length)} of ${allLines.length}]\n${slice}`,
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: 'write_file',
+    perm: 'fs_write',
+    description: 'Create or overwrite (or append to) a local text file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+        mode: { type: 'string', enum: ['rewrite', 'append'] },
+      },
+      required: ['path', 'content'],
+    },
+    handler: async (args, config) => {
+      const file = assertPathAllowed(args.path, config);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (args.mode === 'append') fs.appendFileSync(file, args.content, 'utf8');
+      else fs.writeFileSync(file, args.content, 'utf8');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Successfully ${args.mode === 'append' ? 'appended' : 'wrote'} ${args.content.length} chars to ${file}`,
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: 'edit_block',
+    perm: 'fs_edit',
+    description: 'Replace an exact text block inside an existing file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        old_string: { type: 'string' },
+        new_string: { type: 'string' },
+      },
+      required: ['path', 'old_string', 'new_string'],
+    },
+    handler: async (args, config) => {
+      const file = assertPathAllowed(args.path, config);
+      const raw = fs.readFileSync(file, 'utf8');
+      if (!raw.includes(args.old_string)) {
+        throw new Error('old_string not found in file.');
+      }
+      const next = raw.replace(args.old_string, args.new_string);
+      fs.writeFileSync(file, next, 'utf8');
+      return { content: [{ type: 'text', text: `Updated ${file}` }] };
+    },
+  },
+  {
+    name: 'create_directory',
+    perm: 'fs_mkdir',
+    description: 'Create a directory (including nested parent folders).',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+    handler: async (args, config) => {
+      const dir = assertPathAllowed(args.path, config);
+      fs.mkdirSync(dir, { recursive: true });
+      return { content: [{ type: 'text', text: `Directory ready: ${dir}` }] };
+    },
+  },
+  {
+    name: 'delete_path',
+    perm: 'fs_delete',
+    description: 'Delete a file or directory inside Allowed Roots.',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+    handler: async (args, config) => {
+      const target = assertPathAllowed(args.path, config);
+      fs.rmSync(target, { recursive: true, force: true });
+      return { content: [{ type: 'text', text: `Deleted: ${target}` }] };
+    },
+  },
+  {
+    name: 'search_files',
+    perm: 'fs_search',
+    description: 'Search filenames matching a substring under a directory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        query: { type: 'string' },
+        maxResults: { type: 'number' },
+      },
+      required: ['path', 'query'],
+    },
+    handler: async (args, config) => {
+      const root = assertPathAllowed(args.path, config);
+      const q = String(args.query).toLowerCase();
+      const max = Math.max(1, Math.min(200, Number(args.maxResults || 60)));
+      const hits = [];
+      const walk = (curr) => {
+        if (hits.length >= max) return;
+        let entries = [];
+        try {
+          entries = fs.readdirSync(curr, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          if (hits.length >= max) break;
+          if (e.name === 'node_modules' || e.name === '.git') continue;
+          const full = path.join(curr, e.name);
+          if (e.name.toLowerCase().includes(q)) hits.push(full);
+          if (e.isDirectory()) walk(full);
+        }
+      };
+      walk(root);
+      return { content: [{ type: 'text', text: hits.join('\n') || '(no matches)' }] };
+    },
+  },
+  {
+    name: 'run_command',
+    perm: 'shell_run',
+    description: 'Execute a PowerShell command on Windows and return stdout/stderr.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        timeoutMs: { type: 'number' },
+      },
+      required: ['command'],
+    },
+    handler: async (args, config) => {
+      assertCommandAllowed(args.command, config);
+      const res = await runPs(args.command, args.timeoutMs || config.commandTimeoutMs || 30000);
+      const text = `Exit code: ${res.exitCode}\n${res.stdout ? res.stdout : ''}${res.stderr ? `\n[STDERR]\n${res.stderr}` : ''}`;
+      return { content: [{ type: 'text', text: text.trim() }] };
+    },
+  },
+  {
+    name: 'start_process',
+    perm: 'proc_start',
+    description: 'Start a tracked background PowerShell process and return its PID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        cwd: { type: 'string' },
+      },
+      required: ['command'],
+    },
+    handler: async (args, config) => {
+      assertCommandAllowed(args.command, config);
+      const cwd = args.cwd ? assertPathAllowed(args.cwd, config) : undefined;
+      const child = spawn('powershell.exe', ['-NoProfile', '-Command', args.command], {
+        cwd,
+        windowsHide: true,
+      });
+      const rec = {
+        pid: child.pid,
+        command: args.command,
+        output: '',
+        exited: false,
+        exitCode: null,
+        child,
+      };
+      child.stdout.on('data', (d) => {
+        rec.output = (rec.output + d.toString()).slice(-120000);
+      });
+      child.stderr.on('data', (d) => {
+        rec.output = (rec.output + d.toString()).slice(-120000);
+      });
+      child.on('close', (code) => {
+        rec.exited = true;
+        rec.exitCode = code;
+      });
+      managedProcs.set(child.pid, rec);
+      return { content: [{ type: 'text', text: `Started process PID ${child.pid}` }] };
+    },
+  },
+  {
+    name: 'read_process_output',
+    perm: 'proc_read',
+    description: 'Read buffered output from a process started by start_process.',
+    inputSchema: {
+      type: 'object',
+      properties: { pid: { type: 'number' } },
+      required: ['pid'],
+    },
+    handler: async (args) => {
+      const rec = managedProcs.get(Number(args.pid));
+      if (!rec) throw new Error(`Tracked PID ${args.pid} not found.`);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `PID ${rec.pid} | exited=${rec.exited} | exitCode=${rec.exitCode}\n${rec.output}`,
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: 'list_processes',
+    perm: 'proc_list',
+    description: 'List top running Windows processes by memory.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'number' } },
+    },
+    handler: async (args) => {
+      const limit = Math.max(5, Math.min(80, Number(args.limit || 25)));
+      const res = await runPs(
+        `Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First ${limit} Id,ProcessName,@{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize | Out-String`
+      );
+      return { content: [{ type: 'text', text: res.stdout || '(none)' }] };
+    },
+  },
+  {
+    name: 'kill_process',
+    perm: 'proc_kill',
+    description: 'Terminate a process by PID.',
+    inputSchema: {
+      type: 'object',
+      properties: { pid: { type: 'number' } },
+      required: ['pid'],
+    },
+    handler: async (args) => {
+      const pid = Number(args.pid);
+      const res = await runPs(`Stop-Process -Id ${pid} -Force -ErrorAction Stop`);
+      return { content: [{ type: 'text', text: `Stopped PID ${pid}. ${res.stdout}` }] };
+    },
+  },
+  {
+    name: 'capture_screen',
+    perm: 'screen_capture',
+    description:
+      'Capture a live screenshot of the Windows desktop (or a specific window) and return it directly as an image in the chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        monitor: { type: 'number', description: '1-based monitor index (default 1)' },
+        windowTitle: { type: 'string', description: 'Optional partial window title to capture' },
+        maxWidth: { type: 'number', description: 'Max width in px (640-1920, default 1280)' },
+        quality: { type: 'number', description: 'JPEG quality (35-95, default 78)' },
+      },
+    },
+    handler: async (args, config) => {
+      const shot = await captureScreenInternal(config, args || {});
+      return {
+        previewImage: shot.dataUrl,
+        content: [
+          {
+            type: 'text',
+            text: `Captured "${shot.name}" (${shot.width}x${shot.height}, ${Math.round(shot.bytes / 1024)} KB JPEG)`,
+          },
+          {
+            type: 'image',
+            data: shot.base64,
+            mimeType: shot.mimeType,
+          },
+        ],
+      };
+    },
+  },
+  {
+    name: 'get_clipboard',
+    perm: 'clipboard_read',
+    description: 'Read current text from the Windows clipboard.',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => ({
+      content: [{ type: 'text', text: clipboard.readText() || '(clipboard empty)' }],
+    }),
+  },
+  {
+    name: 'set_clipboard',
+    perm: 'clipboard_write',
+    description: 'Write text into the Windows clipboard.',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+    },
+    handler: async (args) => {
+      clipboard.writeText(String(args.text || ''));
+      return { content: [{ type: 'text', text: `Clipboard updated (${String(args.text || '').length} chars).` }] };
+    },
+  },
+  {
+    name: 'get_system_stats',
+    perm: 'system_stats',
+    description: 'Get live Windows CPU, RAM, uptime, and GPU (nvidia-smi) metrics.',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => {
+      const totalGb = (os.totalmem() / 1024 ** 3).toFixed(1);
+      const freeGb = (os.freemem() / 1024 ** 3).toFixed(1);
+      const gpuRes = await runPs(
+        'if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader } else { "no-gpu" }',
+        5000
+      );
+      const info = {
+        hostname: os.hostname(),
+        platform: `${os.platform()} ${os.release()}`,
+        cpus: os.cpus().length,
+        ramUsedGb: (Number(totalGb) - Number(freeGb)).toFixed(1),
+        ramTotalGb: totalGb,
+        uptimeHours: (os.uptime() / 3600).toFixed(2),
+        gpu: gpuRes.stdout,
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
+    },
+  },
+  {
+    name: 'list_windows',
+    perm: 'window_list',
+    description: 'List open visible desktop windows with their PID and title.',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => {
+      const res = await runPs(
+        "Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object Id,ProcessName,MainWindowTitle | Format-Table -AutoSize | Out-String"
+      );
+      return { content: [{ type: 'text', text: res.stdout || '(no titled windows)' }] };
+    },
+  },
+  {
+    name: 'focus_window',
+    perm: 'window_focus',
+    description: 'Bring a visible window to foreground by partial title.',
+    inputSchema: {
+      type: 'object',
+      properties: { title: { type: 'string' } },
+      required: ['title'],
+    },
+    handler: async (args) => {
+      const safe = String(args.title || '').replace(/'/g, "''");
+      const res = await runPs(
+        `$w = Get-Process | Where-Object { $_.MainWindowTitle -like '*${safe}*' } | Select-Object -First 1; if ($w) { $ws = New-Object -ComObject WScript.Shell; $ws.AppActivate($w.Id) | Out-Null; "Focused: $($w.MainWindowTitle)" } else { "Window not found" }`
+      );
+      return { content: [{ type: 'text', text: res.stdout }] };
+    },
+  },
+];
+
+function getEnabledTools(config) {
+  return TOOL_DEFS.filter((t) => config.permissions[t.perm] === true).map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  }));
+}
+
+async function executeTool(name, args, config) {
+  const start = Date.now();
+  const def = TOOL_DEFS.find((t) => t.name === name);
+  if (!def) {
+    eventBus.recordToolCall({
+      tool: name,
+      args,
+      status: 'error',
+      durationMs: Date.now() - start,
+      summary: 'Unknown tool',
+    });
+    throw new Error(`Unknown tool: ${name}`);
+  }
+  if (!config.permissions[def.perm]) {
+    const msg = `Permission "${def.perm}" is disabled in Super-Desktop-Remote settings.`;
+    eventBus.log('warn', 'permission', `Blocked ${name}: ${msg}`);
+    eventBus.recordToolCall({
+      tool: name,
+      args,
+      status: 'blocked',
+      durationMs: Date.now() - start,
+      summary: msg,
+    });
+    return {
+      isError: true,
+      content: [{ type: 'text', text: msg }],
+    };
+  }
+  try {
+    const result = await def.handler(args || {}, config);
+    const previewImage = result.previewImage || null;
+    const content = result.content || [];
+    const textPreview = content
+      .filter((c) => c.type === 'text')
+      .map((c) => c.text)
+      .join(' ')
+      .slice(0, 500);
+    const durationMs = Date.now() - start;
+    eventBus.log('info', 'tool', `${name} completed in ${durationMs}ms`);
+    eventBus.recordToolCall({
+      tool: name,
+      args,
+      status: 'ok',
+      durationMs,
+      summary: textPreview || '(ok)',
+      previewImage,
+    });
+    return { content };
+  } catch (err) {
+    const durationMs = Date.now() - start;
+    eventBus.log('error', 'tool', `${name} failed: ${err.message}`);
+    eventBus.recordToolCall({
+      tool: name,
+      args,
+      status: 'error',
+      durationMs,
+      summary: err.message,
+    });
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `Error: ${err.message}` }],
+    };
+  }
+}
+
+module.exports = {
+  TOOL_DEFS,
+  getEnabledTools,
+  executeTool,
+  captureScreenInternal,
+};

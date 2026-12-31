@@ -1,0 +1,50 @@
+{
+  "name": "super-desktop-remote",
+  "version": "1.0.0",
+  "description": "Self-hosted, zero-quota remote MCP desktop server with live tool-call inspector, screen capture, granular permissions, and guided tunnel setup.",
+  "main": "src/main/main.js",
+  "author": "Sourish",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win nsis --x64",
+    "build:dir": "electron-builder --win dir --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.superdesktopremote.app",
+    "productName": "Super-Desktop-Remote",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "${productName}-Setup-${version}.${ext}",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Super-Desktop-Remote",
+      "uninstallDisplayName": "Super-Desktop-Remote",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

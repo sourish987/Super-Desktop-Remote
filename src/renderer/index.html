@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Super-Desktop-Remote</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- COMMERCIAL FIRST-RUN GUIDED SETUP WIZARD (SINGLE PERMANENT PATH) -->
+  <div id="setup-wizard" class="wizard-overlay hidden">
+    <div class="wizard-card">
+      <div class="wizard-header">
+        <div class="brand-logo">SDR</div>
+        <div>
+          <h2>Super-Desktop-Remote Setup</h2>
+          <p class="subtitle">One-time guided setup for your free, permanent HTTPS remote link</p>
+        </div>
+      </div>
+
+      <div class="wizard-steps">
+        <div class="wstep active" data-wstep="1">1. Engine</div>
+        <div class="wstep" data-wstep="2">2. Install Bridge</div>
+        <div class="wstep" data-wstep="3">3. Connect &amp; Activate</div>
+        <div class="wstep" data-wstep="4">4. Copy Permanent URL</div>
+      </div>
+
+      <div class="wizard-body">
+        <!-- Step 1 -->
+        <div class="wpane active" data-wpane="1">
+          <div class="wizard-check-box ok">
+            <div class="check-circle">✓</div>
+            <div>
+              <h4>Core MCP Engine — Bundled &amp; Ready</h4>
+              <p class="subtitle">Node.js runtime, Streamable HTTP MCP Server, Clipboard, System Telemetry, and Native Windows Screen Capture are already packaged inside this app. Zero downloads needed.</p>
+            </div>
+          </div>
+          <p class="wizard-hint">Click <b>Next</b> to set up your single, free, permanent HTTPS address so Gemini, ChatGPT, or Claude can connect to this PC from any network forever.</p>
+        </div>
+
+        <!-- Step 2 -->
+        <div class="wpane" data-wpane="2">
+          <h4>Step 2: Install Tailscale (Free Permanent HTTPS Bridge)</h4>
+          <p class="subtitle" style="margin:6px 0 14px;">Tailscale gives this PC a permanent <code>https://&lt;pc-name&gt;.&lt;tailnet&gt;.ts.net/mcp</code> address with zero domain purchase and zero monthly quota.</p>
+          <div id="wiz-ts-install-box" class="wizard-check-box">
+            <div id="wiz-ts-install-icon" class="check-circle">…</div>
+            <div>
+              <h4 id="wiz-ts-install-title">Checking Tailscale installation...</h4>
+              <p id="wiz-ts-install-desc" class="subtitle">Please wait a moment.</p>
+            </div>
+          </div>
+          <div class="wizard-inline-actions">
+            <button id="wiz-btn-install-ts" class="btn primary">Install Tailscale Now</button>
+            <button id="wiz-btn-recheck-2" class="btn secondary">Check Again</button>
+          </div>
+        </div>
+
+        <!-- Step 3 -->
+        <div class="wpane" data-wpane="3">
+          <h4>Step 3: Sign In &amp; Activate Permanent Endpoint</h4>
+          <p class="subtitle" style="margin:6px 0 14px;">Sign in once with any free Google, GitHub, or Microsoft account. If the browser asks you to enable <b>Funnel</b>, click Enable — one time only.</p>
+          <div id="wiz-ts-auth-box" class="wizard-check-box">
+            <div id="wiz-ts-auth-icon" class="check-circle">…</div>
+            <div>
+              <h4 id="wiz-ts-auth-title">Waiting for Tailscale sign-in</h4>
+              <p id="wiz-ts-auth-desc" class="subtitle">Click "Sign In (Free Account)" below to open the browser.</p>
+            </div>
+          </div>
+          <div class="wizard-inline-actions">
+            <button id="wiz-btn-login-ts" class="btn secondary">1. Sign In (Free Account)</button>
+            <button id="wiz-btn-activate-funnel" class="btn primary">2. Activate Permanent HTTPS Link</button>
+          </div>
+          <div id="wiz-step3-msg" class="wizard-msg"></div>
+        </div>
+
+        <!-- Step 4 -->
+        <div class="wpane" data-wpane="4">
+          <h4>You're All Set! Copy Once &amp; Use Forever</h4>
+          <p class="subtitle" style="margin:6px 0 14px;">Paste this permanent URL and Bearer Token once into your Gemini, ChatGPT, or Claude custom MCP connector. It will stay the same across restarts.</p>
+
+          <label class="field-label">Permanent HTTPS MCP URL</label>
+          <div class="copy-row">
+            <input id="wiz-out-url" type="text" readonly />
+            <button class="btn primary sm" data-copy-from="wiz-out-url">Copy URL</button>
+          </div>
+
+          <label class="field-label" style="margin-top:12px;">Bearer Auth Token</label>
+          <div class="copy-row">
+            <input id="wiz-out-token" type="text" readonly />
+            <button class="btn secondary sm" data-copy-from="wiz-out-token">Copy Token</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="wizard-footer">
+        <button id="wiz-btn-back" class="btn secondary">Back</button>
+        <div class="row-gap">
+          <button id="wiz-btn-skip" class="btn secondary sm">Skip for now</button>
+          <button id="wiz-btn-next" class="btn primary">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">SDR</div>
+        <div>
+          <div class="brand-title">Super-Desktop-Remote</div>
+          <div class="brand-sub">Permanent Local MCP · v1.0</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="dashboard">Dashboard &amp; Connect</button>
+        <button class="nav-btn" data-tab="inspector">Live Tool Calls <span id="nav-call-count" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="permissions">Permissions &amp; Sandbox</button>
+        <button class="nav-btn" data-tab="logs">Live Logs</button>
+        <button class="nav-btn" data-tab="setup">System &amp; Setup</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-status">
+          <span id="dot-server" class="dot offline"></span>
+          <span id="txt-server-side">MCP Stopped</span>
+        </div>
+        <div class="mini-status">
+          <span id="dot-tunnel" class="dot offline"></span>
+          <span id="txt-tunnel-side">Permanent Link Offline</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Dashboard &amp; Connect</h1>
+          <p class="subtitle">Zero-quota self-hosted MCP server · One permanent HTTPS endpoint forever</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-open-wizard" class="btn secondary">Setup Wizard</button>
+          <button id="btn-test-shot" class="btn secondary">Test Screenshot</button>
+          <button id="btn-toggle-server" class="btn primary">Start Server</button>
+        </div>
+      </header>
+
+      <!-- TAB: DASHBOARD -->
+      <section id="tab-dashboard" class="tab active">
+        <div class="kpi-grid">
+          <div class="card kpi">
+            <div class="kpi-label">Total Tool Calls</div>
+            <div id="kpi-total" class="kpi-value">0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">Succeeded</div>
+            <div id="kpi-ok" class="kpi-value emerald">0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">Blocked / Errors</div>
+            <div id="kpi-err" class="kpi-value amber">0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">Avg Latency</div>
+            <div id="kpi-lat" class="kpi-value cyan">0 ms</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Permanent Cloud LLM Connector Endpoint</h3>
+            <div class="row-gap">
+              <span id="tunnel-pill" class="pill offline">Not Activated</span>
+              <button id="btn-ts-funnel" class="btn primary sm">Activate Permanent URL</button>
+            </div>
+          </div>
+
+          <label class="field-label">Permanent HTTPS MCP URL (Set once in Gemini / ChatGPT / Claude — never changes)</label>
+          <div class="copy-row">
+            <input id="input-public-url" type="text" readonly placeholder="Run Setup Wizard or click 'Activate Permanent URL'..." />
+            <button class="btn primary sm" data-copy-from="input-public-url">Copy URL</button>
+          </div>
+
+          <label class="field-label" style="margin-top:12px;">Local MCP URL (Same PC Only)</label>
+          <div class="copy-row">
+            <input id="input-local-url" type="text" readonly value="http://127.0.0.1:8787/mcp" />
+            <button class="btn secondary sm" data-copy-from="input-local-url">Copy Local</button>
+          </div>
+
+          <label class="field-label" style="margin-top:12px;">Bearer Auth Token</label>
+          <div class="copy-row">
+            <input id="input-token" type="password" readonly />
+            <button id="btn-toggle-token" class="btn secondary sm">Show</button>
+            <button class="btn secondary sm" data-copy-from="input-token">Copy Token</button>
+            <button id="btn-regen-token" class="btn danger sm">Regenerate</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>Quick Client JSON Snippet (Cursor / VS Code)</h3>
+              <button class="btn secondary sm" data-copy-from="snippet-json">Copy JSON</button>
+            </div>
+            <textarea id="snippet-json" class="code-box" readonly rows="9"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Quick cURL Health Check</h3>
+              <button class="btn secondary sm" data-copy-from="snippet-curl">Copy Command</button>
+            </div>
+            <textarea id="snippet-curl" class="code-box" readonly rows="9"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: LIVE TOOL CALL INSPECTOR -->
+      <section id="tab-inspector" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <h3>Live Cloud LLM Tool Calls (Current Session)</h3>
+            <button id="btn-clear-calls" class="btn danger sm">Clear Feed</button>
+          </div>
+          <div id="tool-calls-list" class="calls-list">
+            <div class="empty-state">No tool calls yet. Connect an AI client or click "Test Screenshot" above.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: PERMISSIONS & SANDBOX -->
+      <section id="tab-permissions" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <h3>Security &amp; Authentication</h3>
+          </div>
+          <div class="toggle-grid">
+            <div class="toggle-item">
+              <div>
+                <div class="toggle-title">Require Bearer Auth Token</div>
+                <div class="toggle-desc">Strongly recommended whenever the permanent HTTPS endpoint is active.</div>
+              </div>
+              <label class="switch"><input id="chk-require-auth" type="checkbox" /><span class="slider"></span></label>
+            </div>
+            <div class="toggle-item">
+              <div>
+                <div class="toggle-title">Enable Folder Sandbox</div>
+                <div class="toggle-desc">Restrict all file/directory tools strictly to Allowed Roots below.</div>
+              </div>
+              <label class="switch"><input id="chk-sandbox" type="checkbox" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="card-head" style="margin-top:16px;">
+            <h4>Allowed Root Folders</h4>
+            <button id="btn-add-root" class="btn secondary sm">+ Add Folder</button>
+          </div>
+          <div id="roots-list" class="roots-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>System-Level Tool Ability Toggles</h3>
+            <span class="subtitle">Disabled tools are hidden from tools/list and blocked instantly on tools/call</span>
+          </div>
+          <div id="perm-toggles" class="toggle-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB: LIVE LOGS -->
+      <section id="tab-logs" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <h3>Real-Time Server &amp; Bridge Logs</h3>
+            <div class="row-gap">
+              <select id="log-filter" class="select">
+                <option value="ALL">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button id="btn-copy-logs" class="btn secondary sm">Copy Logs</button>
+              <button id="btn-clear-logs" class="btn danger sm">Clear</button>
+            </div>
+          </div>
+          <div id="log-console" class="log-console"></div>
+        </div>
+      </section>
+
+      <!-- TAB: SYSTEM & SETUP -->
+      <section id="tab-setup" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <h3>Bundled Engine &amp; Permanent Bridge Status</h3>
+            <div class="row-gap">
+              <button id="btn-reopen-wizard" class="btn primary sm">Open Guided Setup Wizard</button>
+              <button id="btn-recheck-prereqs" class="btn secondary sm">Refresh Status</button>
+            </div>
+          </div>
+          <div id="prereqs-list" class="prereqs-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden">Copied!</div>
+  <script src="app.js"></script>
+</body>
+</html>

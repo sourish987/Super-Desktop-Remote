@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build output & installers
+dist/
+out/
+build/
+*.exe
+*.blockmap
+*.7z
+*.nsis
+
+# Logs
+*.log
+npm-debug.log*
+build.log
+rebuild.log
+final-build.log
+
+# Local configs & secrets (NEVER commit)
+.env
+.env.*
+config.json
+*.token
+*.key
+*.pem
+*.pfx
+*.p12
+device.json
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

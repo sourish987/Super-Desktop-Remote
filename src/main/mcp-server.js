@@ -1,0 +1,273 @@
+const http = require('http');
+const crypto = require('crypto');
+const eventBus = require('./event-bus');
+const { getEnabledTools, executeTool } = require('./tools');
+
+class McpHttpServer {
+  constructor(configStore) {
+    this.configStore = configStore;
+    this.server = null;
+    this.running = false;
+    this.port = null;
+    this.host = '127.0.0.1';
+    this.sessions = new Map();
+  }
+
+  getStatus() {
+    const cfg = this.configStore.get();
+    return {
+      running: this.running,
+      host: cfg.host || '127.0.0.1',
+      port: this.running ? this.port : cfg.port,
+      localUrl: `http://127.0.0.1:${this.running ? this.port : cfg.port}/mcp`,
+    };
+  }
+
+  setCors(res) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, Last-Event-ID'
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+  }
+
+  isAuthorized(req, cfg) {
+    if (!cfg.requireAuth) return true;
+    const auth = req.headers['authorization'] || '';
+    const token = cfg.authToken || '';
+    if (!token) return true;
+    const urlObj = new URL(req.url, 'http://127.0.0.1');
+    const qToken = urlObj.searchParams.get('token');
+    return auth === `Bearer ${token}` || qToken === token;
+  }
+
+  readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > 20 * 1024 * 1024) {
+          reject(new Error('Payload too large'));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        try {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve(text ? JSON.parse(text) : {});
+        } catch (err) {
+          reject(err);
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  sendJson(res, status, obj, sessionId = null) {
+    this.setCors(res);
+    if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(obj));
+  }
+
+  async handleRpc(msg, cfg, sessionId) {
+    const id = Object.prototype.hasOwnProperty.call(msg, 'id') ? msg.id : null;
+    const method = msg.method || '';
+    const params = msg.params || {};
+
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: params.protocolVersion || '2025-03-26',
+          capabilities: {
+            tools: { listChanged: true },
+          },
+          serverInfo: {
+            name: 'super-desktop-remote',
+            version: '1.0.0',
+          },
+        },
+      };
+    }
+
+    if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+      return null;
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      const tools = getEnabledTools(cfg);
+      eventBus.log('info', 'mcp', `tools/list -> ${tools.length} enabled tools`);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { tools },
+      };
+    }
+
+    if (method === 'tools/call') {
+      const name = params.name;
+      const args = params.arguments || {};
+      const result = await executeTool(name, args, cfg);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result,
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32601,
+        message: `Method not found: ${method}`,
+      },
+    };
+  }
+
+  start() {
+    if (this.running) return Promise.resolve(this.getStatus());
+    const cfg = this.configStore.get();
+    this.port = Number(cfg.port || 8787);
+    this.host = cfg.host || '127.0.0.1';
+
+    return new Promise((resolve, reject) => {
+      this.server = http.createServer(async (req, res) => {
+        this.setCors(res);
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const urlObj = new URL(req.url, `http://${this.host}:${this.port}`);
+        const pathname = urlObj.pathname;
+        const liveCfg = this.configStore.get();
+
+        if (pathname === '/health') {
+          this.sendJson(res, 200, {
+            ok: true,
+            name: 'Super-Desktop-Remote',
+            version: '1.0.0',
+            toolsEnabled: getEnabledTools(liveCfg).length,
+            requireAuth: liveCfg.requireAuth,
+          });
+          return;
+        }
+
+        if (pathname !== '/mcp') {
+          this.sendJson(res, 404, { error: 'Not found. Use /mcp endpoint.' });
+          return;
+        }
+
+        if (!this.isAuthorized(req, liveCfg)) {
+          eventBus.log('warn', 'auth', `Unauthorized ${req.method} /mcp from ${req.socket.remoteAddress}`);
+          this.sendJson(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <token>.' });
+          return;
+        }
+
+        let sessionId = req.headers['mcp-session-id'];
+        if (!sessionId) {
+          sessionId = crypto.randomUUID();
+        }
+        this.sessions.set(sessionId, Date.now());
+
+        if (req.method === 'GET') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'Mcp-Session-Id': sessionId,
+          });
+          res.write(': connected\n\n');
+          const hb = setInterval(() => {
+            if (!res.writableEnded) res.write(': ping\n\n');
+          }, 20000);
+          req.on('close', () => clearInterval(hb));
+          return;
+        }
+
+        if (req.method === 'DELETE') {
+          this.sessions.delete(sessionId);
+          this.sendJson(res, 200, { ok: true }, sessionId);
+          return;
+        }
+
+        if (req.method === 'POST') {
+          try {
+            const body = await this.readJsonBody(req);
+            if (Array.isArray(body)) {
+              const out = [];
+              for (const m of body) {
+                const r = await this.handleRpc(m, liveCfg, sessionId);
+                if (r) out.push(r);
+              }
+              this.sendJson(res, 200, out, sessionId);
+              return;
+            }
+            const reply = await this.handleRpc(body, liveCfg, sessionId);
+            if (reply === null) {
+              res.writeHead(202, { 'Mcp-Session-Id': sessionId });
+              res.end();
+              return;
+            }
+            this.sendJson(res, 200, reply, sessionId);
+          } catch (err) {
+            eventBus.log('error', 'mcp', `Request error: ${err.message}`);
+            this.sendJson(res, 400, {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: err.message },
+            });
+          }
+          return;
+        }
+
+        this.sendJson(res, 405, { error: 'Method not allowed' });
+      });
+
+      this.server.on('error', (err) => {
+        this.running = false;
+        eventBus.log('error', 'server', `HTTP server error: ${err.message}`);
+        reject(err);
+      });
+
+      this.server.listen(this.port, this.host, () => {
+        this.running = true;
+        eventBus.log('info', 'server', `MCP server listening at http://${this.host}:${this.port}/mcp`);
+        eventBus.emit('server_status', this.getStatus());
+        resolve(this.getStatus());
+      });
+    });
+  }
+
+  stop() {
+    if (!this.server || !this.running) {
+      this.running = false;
+      eventBus.emit('server_status', this.getStatus());
+      return Promise.resolve(this.getStatus());
+    }
+    return new Promise((resolve) => {
+      this.server.close(() => {
+        this.running = false;
+        this.server = null;
+        eventBus.log('info', 'server', 'MCP server stopped.');
+        eventBus.emit('server_status', this.getStatus());
+        resolve(this.getStatus());
+      });
+    });
+  }
+}
+
+module.exports = McpHttpServer;
