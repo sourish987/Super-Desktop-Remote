@@ -617,10 +617,12 @@ async function loadMainWithMocks(mockOverrides = {}) {
     });
 
     /* ================= D4: SECURITY.md Truthful Reporting Status ================= */
-    await test('D4-01: SECURITY.md does not advertise disabled Private Vulnerability Reporting or invent emails', () => {
+    await test('D4-01: SECURITY.md reflects enabled GitHub Private Vulnerability Reporting without invented emails', () => {
       const md = fs.readFileSync(securityMdPath, 'utf8');
-      assert(!md.includes('security/advisories/new'), 'Must not link disabled GitHub advisory submission URL as active');
-      assert(/disabled.*enabled:\s*false|enabled:\s*false/i.test(md), 'Must truthfully disclose enabled: false');
+      assert(/Private Vulnerability Reporting\*\*\s+is\s+\*\*enabled\*\*/i.test(md), 'Must state Private Vulnerability Reporting is enabled');
+      assert(/Security\s+→\s+Advisories\s+→\s+Report a vulnerability/i.test(md), 'Must direct researchers to Security → Advisories → Report a vulnerability');
+      assert(!/disabled.*enabled:\s*false|enabled:\s*false|currently disabled|not currently active/i.test(md), 'Must not retain outdated disabled claims');
+      assert(/do not open a public Issue or Discussion/i.test(md), 'Must warn against public Issues or Discussions');
       assert(!/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(md), 'Must not contain an invented email address');
       assert(!md.includes('electron@35.7.5'), 'Must not reference stale Electron 35.7.5');
       assert(md.includes('45.8.3'), 'Must reference upgraded Electron 45.8.3');
