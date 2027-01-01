@@ -12,11 +12,15 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in **Super-Desktop-Remote**, **do not open a public issue** and do not post proof-of-concept details, tokens, or reproduction payloads in public threads.
+If you discover a security vulnerability in **Super-Desktop-Remote**, **do not open a public Issue or Discussion**, and do not publish vulnerability details, exploit code, credentials, tokens, or other sensitive information publicly.
 
-> **Status Notice (D4 — Unresolved):** As of `2027-01-01`, GitHub **Private Vulnerability Reporting** is **disabled** (`enabled: false`) on `sourish987/Super-Desktop-Remote`, and no verified private security contact email has been published for this repository yet. A private submission channel is not currently active until the repository maintainer enables Private Vulnerability Reporting in GitHub repository settings or publishes a verified private contact address.
+GitHub **Private Vulnerability Reporting** is **enabled** on `sourish987/Super-Desktop-Remote`. Report vulnerabilities privately through GitHub's workflow:
 
-Once a private channel is enabled, please include:
+1. Open the repository on GitHub (`https://github.com/sourish987/Super-Desktop-Remote`).
+2. Go to **Security → Advisories → Report a vulnerability**.
+3. Submit the private advisory report with the details below.
+
+Please include:
 - Affected version and Windows build.
 - Steps to reproduce or minimal proof-of-concept request/config.
 - Expected vs. actual security boundary behavior.
