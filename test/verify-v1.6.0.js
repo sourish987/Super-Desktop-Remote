@@ -385,6 +385,75 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
         fs.rmSync(hDir, { recursive: true, force: true });
       }
     });
+
+    await test('V16-14: ConfigStore atomic writes, failed rename rollback, interrupted tmp, and corrupt JSON preservation', async () => {
+      const cDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-cfg-atomic-'));
+      try {
+        // 1. Normal save + reload preservation
+        const store = new ConfigStore(cDir);
+        const origToken = store.get().authToken;
+        store.update({ port: 9123, allowedRoots: ['C:\\SafeRoot'] });
+        const reloaded = new ConfigStore(cDir);
+        assert.strictEqual(reloaded.get().port, 9123);
+        assert.strictEqual(reloaded.get().authToken, origToken);
+        assert.deepStrictEqual(reloaded.get().allowedRoots, ['C:\\SafeRoot']);
+
+        // 2. Leftover interrupted .tmp file is ignored on load
+        fs.writeFileSync(path.join(cDir, 'config.json.999.deadbeef.tmp'), '{"partial":', 'utf8');
+        const afterTmp = new ConfigStore(cDir);
+        assert.strictEqual(afterTmp.get().port, 9123);
+
+        // 3. Failed rename preserves prior disk config AND in-memory state, and cleans up temp file
+        const beforeText = fs.readFileSync(path.join(cDir, 'config.json'), 'utf8');
+        const failingFs = {
+          mkdirSync: fs.mkdirSync.bind(fs),
+          existsSync: fs.existsSync.bind(fs),
+          readFileSync: fs.readFileSync.bind(fs),
+          openSync: fs.openSync.bind(fs),
+          writeSync: fs.writeSync.bind(fs),
+          fsyncSync: fs.fsyncSync.bind(fs),
+          closeSync: fs.closeSync.bind(fs),
+          unlinkSync: fs.unlinkSync.bind(fs),
+          copyFileSync: fs.copyFileSync.bind(fs),
+          renameSync: () => { throw new Error('Simulated EPERM rename failure'); },
+        };
+        const failStore = new ConfigStore(cDir, { fs: failingFs });
+        assert.throws(() => failStore.update({ port: 9999 }), /EPERM/);
+        assert.strictEqual(failStore.get().port, 9123, 'In-memory config must stay unchanged on failed save');
+        assert.strictEqual(fs.readFileSync(path.join(cDir, 'config.json'), 'utf8'), beforeText, 'Disk config must stay unchanged');
+        const leftoverTmps = fs.readdirSync(cDir).filter((f) => f.endsWith('.tmp') && !f.includes('deadbeef'));
+        assert.strictEqual(leftoverTmps.length, 0, 'Temp file must be cleaned up on failed rename');
+
+        // 4. Concurrent Promise.all updates preserve integrity (valid JSON, no corruption)
+        const concStore = new ConfigStore(cDir);
+        await Promise.all([
+          Promise.resolve().then(() => concStore.update({ commandTimeoutMs: 41000 })),
+          Promise.resolve().then(() => concStore.update({ screenshotQuality: 85 })),
+          Promise.resolve().then(() => concStore.update({ validationTimeoutMs: 20000 })),
+        ]);
+        const afterConc = new ConfigStore(cDir).get();
+        assert.strictEqual(afterConc.commandTimeoutMs, 41000);
+        assert.strictEqual(afterConc.screenshotQuality, 85);
+        assert.strictEqual(afterConc.validationTimeoutMs, 20000);
+
+        // 5. Corrupt JSON preserved verbatim + forensic .corrupt.* backup created (never silently overwritten)
+        const badDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-cfg-corrupt-'));
+        try {
+          const corruptContent = '{corrupted-json-payload';
+          const badFile = path.join(badDir, 'config.json');
+          fs.writeFileSync(badFile, corruptContent, 'utf8');
+          const recStore = new ConfigStore(badDir);
+          assert.strictEqual(recStore.get().configRecoveryWarning, true);
+          assert(recStore.corruptBackupPath && fs.existsSync(recStore.corruptBackupPath), 'Forensic backup must exist');
+          assert.strictEqual(fs.readFileSync(recStore.corruptBackupPath, 'utf8'), corruptContent);
+          assert.strictEqual(fs.readFileSync(badFile, 'utf8'), corruptContent, 'Original corrupt config.json must NOT be overwritten');
+        } finally {
+          fs.rmSync(badDir, { recursive: true, force: true });
+        }
+      } finally {
+        fs.rmSync(cDir, { recursive: true, force: true });
+      }
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -40,10 +40,42 @@ function generateOwnerCode() {
   return 'sdr_owner_' + crypto.randomBytes(12).toString('base64url');
 }
 
+function atomicWriteJson(filePath, data, fsImpl = fs) {
+  const dir = path.dirname(filePath);
+  fsImpl.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const payload = Buffer.from(JSON.stringify(data, null, 2), 'utf8');
+  let fd = null;
+  try {
+    fd = fsImpl.openSync(tmpPath, 'w', 0o600);
+    let offset = 0;
+    while (offset < payload.length) {
+      offset += fsImpl.writeSync(fd, payload, offset, payload.length - offset);
+    }
+    if (typeof fsImpl.fsyncSync === 'function') {
+      fsImpl.fsyncSync(fd);
+    }
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try { fsImpl.closeSync(fd); } catch {}
+    }
+    try {
+      if (fsImpl.existsSync(tmpPath)) fsImpl.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
 class ConfigStore {
-  constructor(userDataPath) {
+  constructor(userDataPath, opts = {}) {
     this.dir = userDataPath;
     this.filePath = path.join(userDataPath, 'config.json');
+    this.fs = opts.fs || fs;
+    this.lastError = null;
+    this.corruptBackupPath = null;
     this.config = this.load();
   }
 
@@ -99,9 +131,14 @@ class ConfigStore {
   }
 
   load() {
-    try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+    if (this.fs.existsSync(this.filePath)) {
+      let rawText = '';
+      try {
+        rawText = this.fs.readFileSync(this.filePath, 'utf8');
+        const raw = JSON.parse(rawText);
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('Configuration root must be a JSON object.');
+        }
         const defaults = this.getDefaults();
         // Detect pre-v1.5.0 token that was previously rendered in plaintext UI:
         // NEVER silently rotate credentials during upgrade; flag a rotation notice instead.
@@ -136,9 +173,19 @@ class ConfigStore {
         };
         if (!raw.oauthOwnerCode) this.save(merged);
         return merged;
+      } catch (err) {
+        // Preserve corrupt config verbatim for forensic recovery; never silently overwrite config.json
+        this.lastError = `Corrupt config.json preserved: ${err.message}`;
+        const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+        try {
+          this.fs.copyFileSync(this.filePath, backupPath);
+          this.corruptBackupPath = backupPath;
+        } catch {}
+        return {
+          ...this.getDefaults(),
+          configRecoveryWarning: true,
+        };
       }
-    } catch {
-      // fall through to defaults
     }
     const defaults = this.getDefaults();
     this.save(defaults);
@@ -146,9 +193,8 @@ class ConfigStore {
   }
 
   save(nextConfig = this.config) {
-    fs.mkdirSync(this.dir, { recursive: true });
+    atomicWriteJson(this.filePath, nextConfig, this.fs);
     this.config = nextConfig;
-    fs.writeFileSync(this.filePath, JSON.stringify(this.config, null, 2), 'utf8');
     return this.config;
   }
 
@@ -193,4 +239,4 @@ function defaultsSafe(obj) {
   return obj && typeof obj === 'object' ? obj : { ...DEFAULT_PERMISSIONS };
 }
 
-module.exports = { ConfigStore, DEFAULT_PERMISSIONS, AUTH_MODES };
+module.exports = { ConfigStore, DEFAULT_PERMISSIONS, AUTH_MODES, atomicWriteJson };
