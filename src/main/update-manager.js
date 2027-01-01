@@ -35,6 +35,19 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function resolveExpectedSha256(exeAsset, releaseBody = '') {
+  const digestStr = String((exeAsset && exeAsset.digest) || '').trim();
+  const digestMatch = digestStr.match(/^sha256:([a-fA-F0-9]{64})$/);
+  if (digestMatch) {
+    return { sha256: digestMatch[1].toUpperCase(), source: 'github_asset_digest' };
+  }
+  const bodyMatch = String(releaseBody || '').match(/\b([a-fA-F0-9]{64})\b/);
+  if (bodyMatch) {
+    return { sha256: bodyMatch[1].toUpperCase(), source: 'release_notes' };
+  }
+  return { sha256: null, source: null };
+}
+
 function fetchJsonHttps(urlStr, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -82,6 +95,7 @@ class UpdateManager {
       assetName: null,
       assetUrl: null,
       expectedSha256: null,
+      checksumSource: null,
       downloadedPath: null,
       verifiedSha256: null,
       percent: 0,
@@ -110,7 +124,7 @@ class UpdateManager {
       const latestTag = String(release.tag_name || '').replace(/^v/i, '');
       const assets = Array.isArray(release.assets) ? release.assets : [];
       const exeAsset = assets.find((a) => /\.exe$/i.test(String(a.name || '')));
-      const shaMatch = String(release.body || '').match(/\b([a-fA-F0-9]{64})\b/);
+      const checksumInfo = resolveExpectedSha256(exeAsset, release.body);
       const isNewer = latestTag && compareSemver(latestTag, this.currentVersion) > 0;
 
       this.emitProgress({
@@ -120,9 +134,12 @@ class UpdateManager {
         releaseNotes: String(release.body || '').slice(0, 1500),
         assetName: exeAsset ? exeAsset.name : null,
         assetUrl: exeAsset ? exeAsset.browser_download_url : null,
-        expectedSha256: shaMatch ? shaMatch[1].toUpperCase() : null,
+        expectedSha256: checksumInfo.sha256,
+        checksumSource: checksumInfo.source,
         lastCheckedAt: new Date().toISOString(),
-        error: null,
+        error: isNewer && exeAsset && !checksumInfo.sha256
+          ? 'Release found, but no published SHA-256 checksum is available. Download is blocked until a verified checksum is published.'
+          : null,
       });
       return this.getStatus();
     } catch (err) {
@@ -133,6 +150,22 @@ class UpdateManager {
       });
       return this.getStatus();
     }
+  }
+
+  finalizeDownloadedFile(tmpPath, destPath, actualSha) {
+    const cleanupTmp = () => { try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {} };
+    const expected = String(this.state.expectedSha256 || '').trim().toUpperCase();
+    const actual = String(actualSha || '').trim().toUpperCase();
+    if (!/^[A-F0-9]{64}$/.test(expected)) {
+      cleanupTmp();
+      throw new Error('Update integrity check failed: missing or invalid expected SHA-256 checksum.');
+    }
+    if (actual !== expected) {
+      cleanupTmp();
+      throw new Error(`SHA-256 mismatch: expected ${expected}, got ${actual}`);
+    }
+    fs.renameSync(tmpPath, destPath);
+    return { path: destPath, sha256: actual };
   }
 
   downloadFileVerified(urlStr, destPath, redirectsLeft = 4) {
@@ -171,13 +204,13 @@ class UpdateManager {
         res.on('error', (err) => { out.destroy(); cleanupTmp(); reject(err); });
         out.on('finish', () => {
           out.close(() => {
-            const actualSha = hash.digest('hex').toUpperCase();
-            if (this.state.expectedSha256 && actualSha !== this.state.expectedSha256) {
-              cleanupTmp();
-              return reject(new Error(`SHA-256 mismatch: expected ${this.state.expectedSha256}, got ${actualSha}`));
+            try {
+              const actualSha = hash.digest('hex').toUpperCase();
+              const finalized = this.finalizeDownloadedFile(tmpPath, destPath, actualSha);
+              resolve({ path: finalized.path, sha256: finalized.sha256, bytes: received });
+            } catch (err) {
+              reject(err);
             }
-            fs.renameSync(tmpPath, destPath);
-            resolve({ path: destPath, sha256: actualSha, bytes: received });
           });
         });
       });
@@ -189,6 +222,12 @@ class UpdateManager {
   async downloadAvailableUpdate() {
     if (!this.state.assetUrl || !this.state.assetName) {
       throw new Error('No downloadable installer asset found. Run Check for Updates first.');
+    }
+    const expected = String(this.state.expectedSha256 || '').trim().toUpperCase();
+    if (!/^[A-F0-9]{64}$/.test(expected)) {
+      const msg = 'Update blocked: release does not include a valid published SHA-256 checksum.';
+      this.emitProgress({ status: 'error', error: msg });
+      return this.getStatus();
     }
     fs.mkdirSync(this.updatesDir, { recursive: true });
     const safeName = path.basename(this.state.assetName).replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -211,4 +250,4 @@ class UpdateManager {
   }
 }
 
-module.exports = { UpdateManager, parseSemver, compareSemver };
+module.exports = { UpdateManager, parseSemver, compareSemver, resolveExpectedSha256 };

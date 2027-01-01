@@ -29,7 +29,7 @@ const { ConfigStore } = require('../src/main/config-store');
 const { OAuthManager } = require('../src/main/oauth-manager');
 const McpHttpServer = require('../src/main/mcp-server');
 const { VerificationEngine, VERIFICATION_STATUS, COMPAT_RESULT } = require('../src/main/verification-engine');
-const { UpdateManager, parseSemver, compareSemver } = require('../src/main/update-manager');
+const { UpdateManager, parseSemver, compareSemver, resolveExpectedSha256 } = require('../src/main/update-manager');
 const { LifecycleManager } = require('../src/main/lifecycle-manager');
 const eventBus = require('../src/main/event-bus');
 
@@ -559,6 +559,71 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
       const blocked = await lmStop.attemptBoundedReconnect('tailscale');
       assert.strictEqual(blocked.ok, false);
       assert.strictEqual(blocked.reason, 'stopped');
+    });
+
+    await test('V16-18: UpdateManager enforces fail-closed SHA-256 checksum verification (valid, invalid, missing)', async () => {
+      const crypto = require('crypto');
+      const uDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-upd-sha-'));
+      try {
+        const sampleBytes = Buffer.from('SDR-INSTALLER-TEST-PAYLOAD');
+        const validSha = crypto.createHash('sha256').update(sampleBytes).digest('hex').toUpperCase();
+        const wrongSha = '0'.repeat(64);
+
+        // Trusted source precedence: GitHub asset digest > release notes > null
+        assert.deepStrictEqual(
+          resolveExpectedSha256({ digest: `sha256:${validSha.toLowerCase()}` }, wrongSha),
+          { sha256: validSha, source: 'github_asset_digest' }
+        );
+        assert.deepStrictEqual(
+          resolveExpectedSha256({}, `Checksum: ${validSha}`),
+          { sha256: validSha, source: 'release_notes' }
+        );
+        assert.deepStrictEqual(
+          resolveExpectedSha256({}, 'No checksum published here'),
+          { sha256: null, source: null }
+        );
+
+        // Missing checksum fails closed before download
+        const umMissing = new UpdateManager({ currentVersion: '1.6.0', userDataPath: uDir });
+        umMissing.state.assetName = 'SDR-Setup-1.6.1.exe';
+        umMissing.state.assetUrl = 'https://github.com/sourish987/Super-Desktop-Remote/releases/download/v1.6.1/SDR.exe';
+        umMissing.state.expectedSha256 = null;
+        const missingSt = await umMissing.downloadAvailableUpdate();
+        assert.strictEqual(missingSt.status, 'error');
+        assert(/SHA-256/i.test(missingSt.error));
+
+        // Exercise real UpdateManager.finalizeDownloadedFile() for valid, invalid & missing checksums
+        const umValid = new UpdateManager({ currentVersion: '1.6.0', userDataPath: uDir });
+        umValid.state.expectedSha256 = validSha;
+        const okDest = path.join(uDir, 'ok.exe');
+        const okTmp = `${okDest}.part`;
+        fs.writeFileSync(okTmp, sampleBytes);
+        const finOk = umValid.finalizeDownloadedFile(okTmp, okDest, validSha);
+        assert.strictEqual(finOk.sha256, validSha);
+        assert.strictEqual(fs.existsSync(okDest), true);
+        assert.strictEqual(fs.existsSync(okTmp), false);
+
+        const badDest = path.join(uDir, 'bad.exe');
+        const badTmp = `${badDest}.part`;
+        fs.writeFileSync(badTmp, sampleBytes);
+        umValid.state.expectedSha256 = wrongSha;
+        assert.throws(() => umValid.finalizeDownloadedFile(badTmp, badDest, validSha), /SHA-256 mismatch/);
+        assert.strictEqual(fs.existsSync(badDest), false);
+        assert.strictEqual(fs.existsSync(badTmp), false, 'Mismatched .part file must be deleted');
+
+        const missDest = path.join(uDir, 'miss.exe');
+        const missTmp = `${missDest}.part`;
+        fs.writeFileSync(missTmp, sampleBytes);
+        umValid.state.expectedSha256 = null;
+        assert.throws(() => umValid.finalizeDownloadedFile(missTmp, missDest, validSha), /missing or invalid expected SHA-256/i);
+        assert.strictEqual(fs.existsSync(missDest), false);
+        assert.strictEqual(fs.existsSync(missTmp), false, 'Unverified .part file must be deleted');
+
+        // main.js launch gate verifies expectedSha256 === verifiedSha256
+        assert(mainSrc.includes('st.expectedSha256 !== st.verifiedSha256'), 'update:launchInstaller must enforce matching SHA-256');
+      } finally {
+        fs.rmSync(uDir, { recursive: true, force: true });
+      }
     });
   } finally {
     if (server) await server.stop();

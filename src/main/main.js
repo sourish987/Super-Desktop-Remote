@@ -583,6 +583,9 @@ function registerIpc() {
     if (!st.downloadedPath || st.status !== 'downloaded') {
       throw new Error('No verified downloaded installer is ready to launch.');
     }
+    if (!st.expectedSha256 || !st.verifiedSha256 || st.expectedSha256 !== st.verifiedSha256) {
+      throw new Error('Blocked launching installer: SHA-256 integrity verification is incomplete or mismatched.');
+    }
     const resolved = path.resolve(st.downloadedPath);
     const expectedDir = path.resolve(updateManager.updatesDir) + path.sep;
     if (!resolved.toLowerCase().startsWith(expectedDir.toLowerCase()) || !/\.exe$/i.test(resolved)) {
