@@ -13,7 +13,8 @@
     "test:v1.4": "node test/verify-v1.4.0.js",
     "test:v1.3": "node test/verify-v1.3.0.js",
     "test:shutdown": "node test/verify-d1-d3-shutdown.js",
-    "test:all": "node test/verify-v1.6.0.js && node test/verify-layer1-security.js && node test/verify-v1.5.0.js && node test/verify-v1.4.0.js && node test/verify-v1.3.0.js && node test/verify-d1-d3-shutdown.js",
+    "test:audit": "node test/verify-audit-remediation.js",
+    "test:all": "node test/verify-v1.6.0.js && node test/verify-layer1-security.js && node test/verify-v1.5.0.js && node test/verify-v1.4.0.js && node test/verify-v1.3.0.js && node test/verify-d1-d3-shutdown.js && node test/verify-audit-remediation.js",
     "build": "electron-builder --win nsis --x64",
     "build:dir": "electron-builder --win dir --x64"
   },

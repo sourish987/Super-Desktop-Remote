@@ -81,7 +81,10 @@ function httpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body =
       assert(src.includes("proc.on('error'"), "Missing cloudflared proc.on('error')");
       assert(src.includes('lineBuffers'), 'Missing persistent lineBuffers');
       assert(
-        src.includes('taskkill /PID') || src.includes("execFilePromise('taskkill', ['/PID'"),
+        src.includes('taskkill /PID') ||
+          src.includes("execFilePromise('taskkill', ['/PID'") ||
+          src.includes("_execTrackedFile('taskkill', ['/PID'") ||
+          src.includes("execFile('taskkill', ['/PID'"),
         'Missing Windows tree kill'
       );
     });
