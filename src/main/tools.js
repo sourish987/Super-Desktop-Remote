@@ -501,9 +501,12 @@ const TOOL_DEFS = [
     perm: 'clipboard_read',
     description: 'Read current text from the Windows clipboard.',
     inputSchema: { type: 'object', properties: {} },
-    handler: async () => ({
-      content: [{ type: 'text', text: clipboard.readText() || '(clipboard empty)' }],
-    }),
+    handler: async () => {
+      const text = await clipboard.readText();
+      return {
+        content: [{ type: 'text', text: text || '(clipboard empty)' }],
+      };
+    },
   },
   {
     name: 'set_clipboard',
@@ -515,7 +518,7 @@ const TOOL_DEFS = [
       required: ['text'],
     },
     handler: async (args) => {
-      clipboard.writeText(String(args.text || ''));
+      await clipboard.writeText(String(args.text || ''));
       return { content: [{ type: 'text', text: `Clipboard updated (${String(args.text || '').length} chars).` }] };
     },
   },

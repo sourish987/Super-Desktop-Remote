@@ -246,7 +246,7 @@ function registerIpc() {
     return { token: configStore.get().authToken || '' };
   });
   handleTrusted('credentials:copyToken', async () => {
-    clipboard.writeText(String(configStore.get().authToken || ''));
+    await clipboard.writeText(String(configStore.get().authToken || ''));
     eventBus.log('info', 'security', 'Copied Static Bearer token to local clipboard.');
     return { ok: true };
   });
@@ -255,7 +255,7 @@ function registerIpc() {
     return { ownerCode: configStore.get().oauthOwnerCode || '' };
   });
   handleTrusted('credentials:copyOwnerCode', async () => {
-    clipboard.writeText(String(configStore.get().oauthOwnerCode || ''));
+    await clipboard.writeText(String(configStore.get().oauthOwnerCode || ''));
     eventBus.log('info', 'security', 'Copied OAuth Owner Approval Code to local clipboard.');
     return { ok: true };
   });
@@ -605,7 +605,7 @@ function registerIpc() {
   });
 
   handleTrusted('ui:copy', async (_e, text) => {
-    clipboard.writeText(String(text || ''));
+    await clipboard.writeText(String(text || ''));
     return true;
   });
 
