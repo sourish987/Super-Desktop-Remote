@@ -190,6 +190,47 @@ function httpRequestJson(targetUrl, method = 'GET', bodyObj = null, headers = {}
   });
 }
 
+function createManagedProcessHandle(proc) {
+  const alreadyExited = Boolean(proc && (proc.exitCode !== null && proc.exitCode !== undefined || proc.signalCode !== null && proc.signalCode !== undefined));
+  let resolveExit;
+  const exitPromise = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+  const handle = {
+    proc,
+    pid: proc && Number.isInteger(proc.pid) && proc.pid > 0 ? proc.pid : null,
+    startedAt: new Date().toISOString(),
+    state: alreadyExited ? 'exited' : 'running',
+    exitCode: proc?.exitCode ?? null,
+    signalCode: proc?.signalCode ?? null,
+    error: null,
+    exitPromise,
+    stopPromise: null,
+  };
+  const markExited = (code, signal, err = null) => {
+    if (handle.state === 'exited') return;
+    handle.state = 'exited';
+    handle.exitCode = code !== undefined ? code : (proc?.exitCode ?? null);
+    handle.signalCode = signal !== undefined ? signal : (proc?.signalCode ?? null);
+    if (err) handle.error = err;
+    resolveExit({ exited: true, code: handle.exitCode, signal: handle.signalCode, error: handle.error });
+  };
+  if (alreadyExited) {
+    resolveExit({ exited: true, code: handle.exitCode, signal: handle.signalCode, error: null });
+  } else if (proc && typeof proc.once === 'function') {
+    proc.once('exit', (code, signal) => markExited(code, signal));
+    proc.once('close', (code, signal) => markExited(code, signal));
+    proc.once('error', (err) => {
+      handle.error = err;
+      // Only treat ENOENT / spawn failure (no PID) as definitively exited
+      if (!handle.pid || (err && err.code === 'ENOENT')) {
+        markExited(null, null, err);
+      }
+    });
+  }
+  return handle;
+}
+
 class TunnelManager {
   constructor(userDataPath, opts = {}) {
     this.userDataPath = userDataPath;
@@ -200,6 +241,7 @@ class TunnelManager {
     this._spawnFn = opts.spawnFn || spawn;
     this._activeCliProcs = new Set();
     this._tailscaleOpPromise = Promise.resolve();
+    this._cfNamedOpPromise = Promise.resolve();
     this._tailscaleActiveOp = null;
 
     this.activeProvider = null; // 'tailscale' | 'cloudflare_named' | null
@@ -211,7 +253,9 @@ class TunnelManager {
     this.lastCloudflareNamedMeta = { installed: false, authenticated: false, hostname: '' };
 
     this.cfQuickProc = null;
+    this.cfQuickHandle = null;
     this.cfNamedProc = null;
+    this.cfNamedHandle = null;
     this.cfQuickSessionStartedAt = null;
     this.cfNamedSessionStartedAt = null;
     this.tailscaleStartedByApp = false;
@@ -1170,181 +1214,301 @@ class TunnelManager {
     return result;
   }
 
-  async startCloudflareNamed(namedCfg, port, authToken = '', requireAuth = true, opts = {}) {
-    const slot = this.modeStates.cloudflare_named;
-    slot.lastError = null;
-    slot.wasStopped = false;
-    slot.validation = null;
+  _withCfNamedLock(fn) {
+    const run = this._cfNamedOpPromise.then(fn, fn);
+    this._cfNamedOpPromise = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
-    const cfPath = await this.resolveCloudflared();
-    if (!cfPath) {
-      slot.state = TUNNEL_STATES.NOT_INSTALLED;
-      slot.lastError = 'cloudflared.exe is not installed yet.';
-      throw new Error(slot.lastError);
+  _waitForHandleExit(handle, timeoutMs) {
+    if (!handle || handle.state === 'exited') {
+      return Promise.resolve(true);
     }
-    if (!namedCfg || !namedCfg.tunnelName || !namedCfg.hostname || !namedCfg.configPath) {
-      slot.state = TUNNEL_STATES.AUTHENTICATED;
-      slot.lastError = 'Named Tunnel is not configured yet (provide tunnel name & hostname first).';
-      throw new Error(slot.lastError);
-    }
-    if (!fs.existsSync(namedCfg.configPath)) {
-      slot.state = TUNNEL_STATES.FAILED;
-      slot.lastError = `Named Tunnel config file missing: ${namedCfg.configPath}`;
-      throw new Error(slot.lastError);
-    }
-
-    await this.stopCloudflareNamed();
-    await this.stopCloudflareQuick();
-
-    const publicBase = `https://${namedCfg.hostname}`;
-    const mcpUrl = `${publicBase}/mcp`;
-    this.activeProvider = TUNNEL_MODES.CLOUDFLARE_NAMED;
-    this.publicUrl = publicBase;
-    this.running = true;
-    this.cfNamedSessionStartedAt = new Date().toISOString();
-    slot.endpointUrl = mcpUrl;
-    slot.inFlightAction = 'activating';
-    slot.state = TUNNEL_STATES.ACTIVATING;
-    eventBus.emit('tunnel_status', this.getStatus());
-    eventBus.log('info', 'cloudflare_named', `Starting Named Tunnel "${namedCfg.tunnelName}" -> ${mcpUrl}`);
-
-    return new Promise((resolve, reject) => {
-      let proc;
-      try {
-        proc = spawn(
-          cfPath,
-          ['tunnel', '--no-autoupdate', '--config', namedCfg.configPath, 'run', namedCfg.tunnelId || namedCfg.tunnelName],
-          { windowsHide: true }
-        );
-      } catch (err) {
-        slot.inFlightAction = null;
-        slot.lastError = `Failed to spawn cloudflared Named Tunnel: ${err.message}`;
-        slot.state = TUNNEL_STATES.FAILED;
-        this.running = false;
-        this.publicUrl = null;
-        eventBus.emit('tunnel_status', this.getStatus());
-        return reject(new Error(slot.lastError));
-      }
-      this.cfNamedProc = proc;
+    return new Promise((resolve) => {
       let settled = false;
-      let validationStarted = false;
-      const lineBuffers = { stdout: '', stderr: '' };
+      const timer = setTimeout(() => {
+        if (!settled) { settled = true; resolve(handle.state === 'exited'); }
+      }, Math.max(20, Number(timeoutMs) || 2000));
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      handle.exitPromise.then(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      });
+    });
+  }
 
-      const triggerValidation = () => {
-        if (validationStarted) return;
-        validationStarted = true;
-        slot.inFlightAction = 'validating';
-        slot.state = TUNNEL_STATES.VALIDATING;
-        eventBus.emit('tunnel_status', this.getStatus());
-        setTimeout(async () => {
-          const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_NAMED, opts);
+  async _terminateManagedProcess(handle, { label = 'cloudflare', gracefulTimeoutMs = 2000, forceTimeoutMs = 3000, signal = null } = {}) {
+    if (!handle) return { ok: true, confirmed: true, alreadyExited: true, pid: null };
+    if (handle.stopPromise) return handle.stopPromise;
+
+    const proc = handle.proc;
+    const pid = handle.pid || (proc && Number.isInteger(proc.pid) && proc.pid > 0 ? proc.pid : null);
+    handle.pid = pid;
+
+    const isProcAlreadyExited = () =>
+      handle.state === 'exited' ||
+      Boolean(proc && ((proc.exitCode !== null && proc.exitCode !== undefined) || (proc.signalCode !== null && proc.signalCode !== undefined)));
+
+    if (isProcAlreadyExited()) {
+      handle.state = 'exited';
+      return { ok: true, confirmed: true, alreadyExited: true, pid };
+    }
+
+    handle.stopPromise = (async () => {
+      handle.state = 'exiting';
+      let killErr = null;
+      // 1. Graceful termination request on exact managed ChildProcess handle
+      try {
+        if (proc && typeof proc.kill === 'function') {
+          proc.kill();
+        }
+      } catch (err) {
+        killErr = err;
+        eventBus.log('warn', label, redactText(`Graceful kill failed for PID ${pid}: ${err.message}`));
+      }
+
+      if (await this._waitForHandleExit(handle, gracefulTimeoutMs)) {
+        return { ok: true, confirmed: true, method: 'graceful', pid };
+      }
+
+      // 2. Fallback: Windows PID-scoped tree kill ONLY (NEVER broad process-name kill!)
+      let fallbackErr = null;
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && !isProcAlreadyExited()) {
+        const tkRes = await this._execTrackedFile('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          timeoutMs: forceTimeoutMs,
+          signal,
+        });
+        if (!tkRes.ok && !isProcAlreadyExited()) {
+          fallbackErr = redactText(tkRes.stderr || tkRes.error || `taskkill exited with code ${tkRes.code}`);
+          eventBus.log('error', label, `PID-scoped taskkill failed for PID ${pid}: ${fallbackErr}`);
+        }
+      }
+
+      // 3. Authoritatively verify exit via exact managed ChildProcess handle (NOT process.kill(pid,0))
+      if (await this._waitForHandleExit(handle, forceTimeoutMs)) {
+        return { ok: true, confirmed: true, method: 'taskkill_pid_tree', pid };
+      }
+
+      handle.stopPromise = null; // allow future retry
+      const msg = fallbackErr
+        ? `Could not confirm termination of ${label} PID ${pid}: ${fallbackErr}`
+        : killErr
+          ? `Could not confirm termination of ${label} PID ${pid}: ${redactText(killErr.message)}`
+          : `Timed out waiting for exact ${label} child process (PID ${pid}) to exit.`;
+      return { ok: false, confirmed: false, pid, error: redactText(msg) };
+    })();
+
+    return handle.stopPromise;
+  }
+
+  async startCloudflareNamed(namedCfg, port, authToken = '', requireAuth = true, opts = {}) {
+    return this._withCfNamedLock(async () => {
+      const slot = this.modeStates.cloudflare_named;
+      slot.lastError = null;
+      slot.wasStopped = false;
+      slot.validation = null;
+
+      const cfPath = await this.resolveCloudflared();
+      if (!cfPath) {
+        slot.state = TUNNEL_STATES.NOT_INSTALLED;
+        slot.lastError = 'cloudflared.exe is not installed yet.';
+        throw new Error(slot.lastError);
+      }
+      if (!namedCfg || !namedCfg.tunnelName || !namedCfg.hostname || !namedCfg.configPath) {
+        slot.state = TUNNEL_STATES.AUTHENTICATED;
+        slot.lastError = 'Named Tunnel is not configured yet (provide tunnel name & hostname first).';
+        throw new Error(slot.lastError);
+      }
+      if (!fs.existsSync(namedCfg.configPath)) {
+        slot.state = TUNNEL_STATES.FAILED;
+        slot.lastError = `Named Tunnel config file missing: ${namedCfg.configPath}`;
+        throw new Error(slot.lastError);
+      }
+
+      await this._stopCloudflareNamedUnlocked();
+      await this.stopCloudflareQuick();
+
+      const publicBase = `https://${namedCfg.hostname}`;
+      const mcpUrl = `${publicBase}/mcp`;
+      this.activeProvider = TUNNEL_MODES.CLOUDFLARE_NAMED;
+      this.publicUrl = publicBase;
+      this.running = true;
+      this.cfNamedSessionStartedAt = new Date().toISOString();
+      slot.endpointUrl = mcpUrl;
+      slot.inFlightAction = 'activating';
+      slot.state = TUNNEL_STATES.ACTIVATING;
+      eventBus.emit('tunnel_status', this.getStatus());
+      eventBus.log('info', 'cloudflare_named', `Starting Named Tunnel "${namedCfg.tunnelName}" -> ${mcpUrl}`);
+
+      return new Promise((resolve, reject) => {
+        let proc;
+        try {
+          proc = this._spawnFn(
+            cfPath,
+            ['tunnel', '--no-autoupdate', '--config', namedCfg.configPath, 'run', namedCfg.tunnelId || namedCfg.tunnelName],
+            { windowsHide: true }
+          );
+        } catch (err) {
           slot.inFlightAction = null;
-          slot.validation = check;
-          if (isValidationPassed(check)) {
-            slot.state = TUNNEL_STATES.READY;
-            slot.lastError = null;
-            eventBus.log('info', 'cloudflare_named', `Named Tunnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
-          } else if (isValidationTimedOut(check)) {
-            slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
-            slot.lastError = check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reconfiguring.';
-            eventBus.log('warn', 'cloudflare_named', slot.lastError);
-          } else {
-            slot.state = TUNNEL_STATES.FAILED;
-            slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
-            eventBus.log('error', 'cloudflare_named', slot.lastError);
+          slot.lastError = redactText(`Failed to spawn cloudflared Named Tunnel: ${err.message}`);
+          slot.state = TUNNEL_STATES.FAILED;
+          this.running = false;
+          this.publicUrl = null;
+          eventBus.emit('tunnel_status', this.getStatus());
+          return reject(new Error(slot.lastError));
+        }
+        const handle = createManagedProcessHandle(proc);
+        this.cfNamedProc = proc;
+        this.cfNamedHandle = handle;
+        let settled = false;
+        let validationStarted = false;
+        const lineBuffers = { stdout: '', stderr: '' };
+
+        const triggerValidation = () => {
+          if (validationStarted) return;
+          validationStarted = true;
+          slot.inFlightAction = 'validating';
+          slot.state = TUNNEL_STATES.VALIDATING;
+          eventBus.emit('tunnel_status', this.getStatus());
+          setTimeout(async () => {
+            if (this.cfNamedProc !== proc) return;
+            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_NAMED, opts);
+            if (this.cfNamedProc !== proc) return;
+            slot.inFlightAction = null;
+            slot.validation = check;
+            if (isValidationPassed(check)) {
+              slot.state = TUNNEL_STATES.READY;
+              slot.lastError = null;
+              eventBus.log('info', 'cloudflare_named', `Named Tunnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
+            } else if (isValidationTimedOut(check)) {
+              slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+              slot.lastError = redactText(check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reconfiguring.');
+              eventBus.log('warn', 'cloudflare_named', slot.lastError);
+            } else {
+              slot.state = TUNNEL_STATES.FAILED;
+              slot.lastError = redactText(`Endpoint validation failed: ${check.error || 'MCP check did not pass'}`);
+              eventBus.log('error', 'cloudflare_named', slot.lastError);
+            }
+            eventBus.emit('tunnel_status', this.getStatus());
+            if (!settled) {
+              settled = true;
+              resolve(this.getStatus());
+            }
+          }, 2000);
+        };
+
+        const processLine = (raw) => {
+          const line = raw.trim();
+          if (!line) return;
+          eventBus.log('info', 'cloudflare_named', redactText(line));
+          if (/Registered tunnel connection/i.test(line)) {
+            slot.state = TUNNEL_STATES.ACTIVE;
+            eventBus.emit('tunnel_status', this.getStatus());
+            triggerValidation();
+          }
+        };
+
+        const makeStreamHandler = (name) => (buf) => {
+          lineBuffers[name] += buf.toString('utf8');
+          const parts = lineBuffers[name].split(/\r?\n/);
+          lineBuffers[name] = parts.pop() || '';
+          for (const l of parts) processLine(l);
+        };
+
+        if (proc.stdout) proc.stdout.on('data', makeStreamHandler('stdout'));
+        if (proc.stderr) proc.stderr.on('data', makeStreamHandler('stderr'));
+
+        const onExited = (code, signal) => {
+          if (lineBuffers.stdout) { processLine(lineBuffers.stdout); lineBuffers.stdout = ''; }
+          if (lineBuffers.stderr) { processLine(lineBuffers.stderr); lineBuffers.stderr = ''; }
+          if (this.cfNamedProc === proc) {
+            eventBus.log('warn', 'cloudflare_named', `Named Tunnel exited (code=${code}, signal=${signal || 'none'})`);
+            this.cfNamedProc = null;
+            this.cfNamedHandle = null;
+            slot.inFlightAction = null;
+            if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+              this.running = false;
+              this.publicUrl = null;
+              slot.state = code === 0 ? TUNNEL_STATES.STOPPED : TUNNEL_STATES.FAILED;
+              if (code !== 0 && !slot.lastError) {
+                slot.lastError = `Named Tunnel exited unexpectedly (code ${code}).`;
+              }
+              eventBus.emit('tunnel_status', this.getStatus());
+            }
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error(slot.lastError || `Named Tunnel exited before becoming active (code ${code}).`));
+          }
+        };
+
+        proc.on('error', (err) => {
+          slot.inFlightAction = null;
+          slot.lastError = redactText(`cloudflared Named Tunnel error: ${err.message}`);
+          slot.state = TUNNEL_STATES.FAILED;
+          if (this.cfNamedProc === proc && handle.state === 'exited') {
+            this.cfNamedProc = null;
+            this.cfNamedHandle = null;
+          }
+          if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
+            this.running = false;
+            this.publicUrl = null;
           }
           eventBus.emit('tunnel_status', this.getStatus());
           if (!settled) {
             settled = true;
+            reject(new Error(slot.lastError));
+          }
+        });
+
+        proc.once('exit', (code, signal) => onExited(code, signal));
+        proc.once('close', (code, signal) => onExited(code, signal));
+
+        const startTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            slot.inFlightAction = null;
+            slot.lastError = 'Timed out waiting for Cloudflare Named Tunnel connection registration.';
+            slot.state = TUNNEL_STATES.FAILED;
+            eventBus.emit('tunnel_status', this.getStatus());
             resolve(this.getStatus());
           }
-        }, 2000);
-      };
-
-      const processLine = (raw) => {
-        const line = raw.trim();
-        if (!line) return;
-        eventBus.log('info', 'cloudflare_named', line);
-        if (/Registered tunnel connection/i.test(line)) {
-          slot.state = TUNNEL_STATES.ACTIVE;
-          eventBus.emit('tunnel_status', this.getStatus());
-          triggerValidation();
-        }
-      };
-
-      const makeStreamHandler = (name) => (buf) => {
-        lineBuffers[name] += buf.toString('utf8');
-        const parts = lineBuffers[name].split(/\r?\n/);
-        lineBuffers[name] = parts.pop() || '';
-        for (const l of parts) processLine(l);
-      };
-
-      proc.stdout.on('data', makeStreamHandler('stdout'));
-      proc.stderr.on('data', makeStreamHandler('stderr'));
-
-      proc.on('error', (err) => {
-        slot.inFlightAction = null;
-        slot.lastError = `cloudflared Named Tunnel error: ${err.message}`;
-        slot.state = TUNNEL_STATES.FAILED;
-        this.cfNamedProc = null;
-        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
-          this.running = false;
-          this.publicUrl = null;
-        }
-        eventBus.emit('tunnel_status', this.getStatus());
-        if (!settled) {
-          settled = true;
-          reject(new Error(slot.lastError));
-        }
+        }, 22000);
+        if (startTimer && typeof startTimer.unref === 'function') startTimer.unref();
       });
-
-      proc.on('close', (code) => {
-        if (lineBuffers.stdout) processLine(lineBuffers.stdout);
-        if (lineBuffers.stderr) processLine(lineBuffers.stderr);
-        eventBus.log('warn', 'cloudflare_named', `Named Tunnel exited with code ${code}`);
-        this.cfNamedProc = null;
-        slot.inFlightAction = null;
-        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
-          this.running = false;
-          this.publicUrl = null;
-          slot.state = code === 0 ? TUNNEL_STATES.STOPPED : TUNNEL_STATES.FAILED;
-          if (code !== 0 && !slot.lastError) {
-            slot.lastError = `Named Tunnel exited unexpectedly (code ${code}).`;
-          }
-          eventBus.emit('tunnel_status', this.getStatus());
-        }
-        if (!settled) {
-          settled = true;
-          reject(new Error(slot.lastError || `Named Tunnel exited before becoming active (code ${code}).`));
-        }
-      });
-
-      setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          slot.inFlightAction = null;
-          slot.lastError = 'Timed out waiting for Cloudflare Named Tunnel connection registration.';
-          slot.state = TUNNEL_STATES.FAILED;
-          eventBus.emit('tunnel_status', this.getStatus());
-          resolve(this.getStatus());
-        }
-      }, 22000);
     });
   }
 
-  async stopCloudflareNamed() {
+  async _stopCloudflareNamedUnlocked(opts = {}) {
     const slot = this.modeStates.cloudflare_named;
-    if (this.cfNamedProc) {
-      const pid = this.cfNamedProc.pid;
-      try { this.cfNamedProc.kill(); } catch {}
-      if (process.platform === 'win32' && pid) {
-        await execFilePromise('taskkill', ['/PID', String(Number(pid)), '/T', '/F'], 4000);
+    const handle = this.cfNamedHandle || (this.cfNamedProc ? createManagedProcessHandle(this.cfNamedProc) : null);
+    if (handle) {
+      this.cfNamedHandle = handle;
+      const term = await this._terminateManagedProcess(handle, {
+        label: 'cloudflare_named',
+        gracefulTimeoutMs: opts.gracefulTimeoutMs ?? 2000,
+        forceTimeoutMs: opts.forceTimeoutMs ?? 3000,
+        signal: opts.signal || null,
+      });
+      if (!term.confirmed) {
+        slot.inFlightAction = null;
+        slot.lastError = term.error;
+        slot.state = TUNNEL_STATES.FAILED;
+        eventBus.log('error', 'cloudflare_named', term.error);
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: false, stopError: term.error };
       }
       this.cfNamedProc = null;
+      this.cfNamedHandle = null;
     }
     this.cfNamedSessionStartedAt = null;
     slot.inFlightAction = null;
     slot.validation = null;
+    slot.endpointUrl = null;
+    slot.lastError = null;
     slot.wasStopped = true;
     slot.state = TUNNEL_STATES.STOPPED;
     if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
@@ -1353,7 +1517,11 @@ class TunnelManager {
       this.publicUrl = null;
     }
     eventBus.emit('tunnel_status', this.getStatus());
-    return this.getStatus();
+    return { ...this.getStatus(), stopOk: true };
+  }
+
+  async stopCloudflareNamed(opts = {}) {
+    return this._withCfNamedLock(() => this._stopCloudflareNamedUnlocked(opts));
   }
 
   /* ================= REMOVED IN v1.6.0: CLOUDFLARE QUICK TUNNEL ================= */
@@ -1361,15 +1529,27 @@ class TunnelManager {
     throw new Error('Cloudflare Quick Tunnel has been removed in v1.6.0. Please use Tailscale Funnel or Cloudflare Named Tunnel for a persistent HTTPS endpoint.');
   }
 
-  async stopCloudflareQuick() {
+  async stopCloudflareQuick(opts = {}) {
     const slot = this.modeStates.cloudflare_quick;
-    if (this.cfQuickProc) {
-      const pid = this.cfQuickProc.pid;
-      try { this.cfQuickProc.kill(); } catch {}
-      if (process.platform === 'win32' && pid) {
-        await execFilePromise('taskkill', ['/PID', String(Number(pid)), '/T', '/F'], 4000);
+    const handle = this.cfQuickHandle || (this.cfQuickProc ? createManagedProcessHandle(this.cfQuickProc) : null);
+    if (handle) {
+      this.cfQuickHandle = handle;
+      const term = await this._terminateManagedProcess(handle, {
+        label: 'cloudflare_quick',
+        gracefulTimeoutMs: opts.gracefulTimeoutMs ?? 1500,
+        forceTimeoutMs: opts.forceTimeoutMs ?? 2500,
+        signal: opts.signal || null,
+      });
+      if (!term.confirmed) {
+        slot.inFlightAction = null;
+        slot.lastError = term.error;
+        slot.state = TUNNEL_STATES.FAILED;
+        eventBus.log('error', 'cloudflare_quick', term.error);
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: false, stopError: term.error };
       }
       this.cfQuickProc = null;
+      this.cfQuickHandle = null;
     }
     this.cfQuickSessionStartedAt = null;
     slot.inFlightAction = null;
@@ -1383,13 +1563,14 @@ class TunnelManager {
       this.publicUrl = null;
     }
     eventBus.emit('tunnel_status', this.getStatus());
-    return this.getStatus();
+    return { ...this.getStatus(), stopOk: true };
   }
 
   // Backward-compatible alias for clean shutdown
-  async stopCloudflare() {
-    await this.stopCloudflareQuick();
-    return this.stopCloudflareNamed();
+  async stopCloudflare(opts = {}) {
+    const q = await this.stopCloudflareQuick(opts);
+    const n = await this.stopCloudflareNamed(opts);
+    return { ...n, stopOk: Boolean(q.stopOk && n.stopOk) };
   }
 
   /* ================= ENDPOINT VALIDATION & LIFECYCLE ================= */
@@ -1513,22 +1694,30 @@ class TunnelManager {
     return report;
   }
 
-  async stop(provider = null) {
+  async stop(provider = null, opts = {}) {
     if (provider === TUNNEL_MODES.CLOUDFLARE_QUICK || provider === 'cloudflare') {
-      return this.stopCloudflareQuick();
+      return this.stopCloudflareQuick(opts);
     }
     if (provider === TUNNEL_MODES.CLOUDFLARE_NAMED) {
-      return this.stopCloudflareNamed();
+      return this.stopCloudflareNamed(opts);
     }
     if (provider === TUNNEL_MODES.TAILSCALE) {
-      return this.stopTailscaleFunnel();
+      return this.stopTailscaleFunnel(opts);
     }
-    await this.stopCloudflareQuick();
-    await this.stopCloudflareNamed();
+    const failedProviders = [];
+    const q = await this.stopCloudflareQuick(opts);
+    if (q && q.stopOk === false) failedProviders.push({ provider: 'cloudflare_quick', error: q.stopError });
+    const n = await this.stopCloudflareNamed(opts);
+    if (n && n.stopOk === false) failedProviders.push({ provider: 'cloudflare_named', error: n.stopError });
     if (this.activeProvider === TUNNEL_MODES.TAILSCALE || this.tailscaleStartedByApp) {
-      return this.stopTailscaleFunnel();
+      const t = await this.stopTailscaleFunnel(opts);
+      if (t && t.stopOk === false) failedProviders.push({ provider: 'tailscale', error: t.stopError });
     }
-    return this.getStatus();
+    return {
+      ...this.getStatus(),
+      stopOk: failedProviders.length === 0,
+      failedProviders,
+    };
   }
 
   async cancelOnboarding(mode = null) {
@@ -1610,3 +1799,4 @@ class TunnelManager {
 module.exports = TunnelManager;
 module.exports.parseTailscaleFunnelJson = parseTailscaleFunnelJson;
 module.exports.parseTailscaleFunnelText = parseTailscaleFunnelText;
+module.exports.createManagedProcessHandle = createManagedProcessHandle;
