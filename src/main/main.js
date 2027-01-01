@@ -11,6 +11,7 @@ const { VerificationEngine } = require('./verification-engine');
 const { UpdateManager } = require('./update-manager');
 const { LifecycleManager } = require('./lifecycle-manager');
 const { TOOL_DEFS, captureScreenInternal } = require('./tools');
+const { version: APP_VERSION } = require('../../package.json');
 const http = require('http');
 const https = require('https');
 
@@ -151,7 +152,7 @@ function createWindow() {
     minWidth: 1020,
     icon: path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
     minHeight: 700,
-    title: 'Super-Desktop-Remote v1.6.0',
+    title: `Super-Desktop-Remote v${APP_VERSION}`,
     backgroundColor: '#090d16',
     autoHideMenuBar: true,
     webPreferences: {
@@ -186,7 +187,7 @@ function registerIpc() {
     const cloudflare = await tunnelManager.getCloudflareInfo();
     const cloudflareNamed = await tunnelManager.getCloudflareNamedInfo(cfg.cloudflareNamed || {});
     return {
-      version: '1.6.0',
+      version: APP_VERSION,
       config: sanitizeConfigForRenderer(cfg),
       server: mcpServer.getStatus(),
       tunnel: tunnelManager.getStatus(),
@@ -326,7 +327,7 @@ function registerIpc() {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { protocolVersion: '2025-03-26', clientInfo: { name: `sdr-${p}-wizard-test`, version: '1.5.0' } },
+          params: { protocolVersion: '2025-03-26', clientInfo: { name: `sdr-${p}-wizard-test`, version: APP_VERSION } },
         },
         authHeaders,
         timeoutMs
@@ -664,7 +665,7 @@ app.whenReady().then(async () => {
   const activeRunId = historyStore.startNewRun({
     clientName: 'desktop-app',
     transportProvider: configStore.get().preferredProvider || 'unconfigured',
-    summary: 'Super-Desktop-Remote v1.6.0 session',
+    summary: `Super-Desktop-Remote v${APP_VERSION} session`,
   });
   mcpServer = new McpHttpServer(configStore, historyStore, oauthManager);
   tunnelManager = new TunnelManager(userDataPath);
@@ -676,7 +677,7 @@ app.whenReady().then(async () => {
     oauthManager,
   });
   updateManager = new UpdateManager({
-    currentVersion: '1.6.0',
+    currentVersion: APP_VERSION,
     userDataPath,
     onProgress: (st) => sendToUi('event:update_progress', st),
   });
@@ -693,7 +694,7 @@ app.whenReady().then(async () => {
   createWindow();
   lifecycleManager.startHealthMonitor(60000);
 
-  eventBus.log('info', 'app', `Super-Desktop-Remote v1.6.0 started (run_id: ${activeRunId}).`);
+  eventBus.log('info', 'app', `Super-Desktop-Remote v${APP_VERSION} started (run_id: ${activeRunId}).`);
   if (recovery.interruptedCalls > 0 || recovery.interruptedRuns > 0 || recovery.unknownProcesses > 0) {
     eventBus.log(
       'warn',

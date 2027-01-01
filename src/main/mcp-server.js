@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const eventBus = require('./event-bus');
 const { getEnabledTools, executeTool } = require('./tools');
 const { AUTH_MODES } = require('./config-store');
+const { version: APP_VERSION } = require('../../package.json');
 
 const SUPPORTED_PROTOCOL_VERSIONS = [
   '2025-11-25',
@@ -265,7 +266,7 @@ class McpHttpServer {
           },
           serverInfo: {
             name: 'super-desktop-remote',
-            version: '1.6.0',
+            version: APP_VERSION,
           },
         },
       };
@@ -465,7 +466,7 @@ class McpHttpServer {
           this.sendJson(req, res, 200, {
             ok: true,
             name: 'Super-Desktop-Remote',
-            version: '1.6.0',
+            version: APP_VERSION,
             transport: 'streamable-http-json',
             oauthSupported: Boolean(this.oauthManager),
           }, liveCfg);

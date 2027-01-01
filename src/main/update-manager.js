@@ -11,6 +11,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { version: APP_VERSION } = require('../../package.json');
 
 const DEFAULT_REPO = 'sourish987/Super-Desktop-Remote';
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
@@ -56,7 +57,7 @@ function fetchJsonHttps(urlStr, timeoutMs = 12000) {
       u,
       {
         headers: {
-          'User-Agent': 'Super-Desktop-Remote-Updater/1.6.0',
+          'User-Agent': `Super-Desktop-Remote-Updater/${APP_VERSION}`,
           Accept: 'application/vnd.github+json',
         },
         timeout: timeoutMs,
@@ -80,7 +81,7 @@ function fetchJsonHttps(urlStr, timeoutMs = 12000) {
 }
 
 class UpdateManager {
-  constructor({ currentVersion = '1.6.0', userDataPath, repo = DEFAULT_REPO, onProgress = null }) {
+  constructor({ currentVersion = APP_VERSION, userDataPath, repo = DEFAULT_REPO, onProgress = null }) {
     this.currentVersion = currentVersion;
     this.userDataPath = userDataPath;
     this.updatesDir = path.join(userDataPath, 'updates');
@@ -175,7 +176,7 @@ class UpdateManager {
       if (u.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(u.hostname.toLowerCase())) {
         return reject(new Error(`Untrusted update download host: ${u.hostname}`));
       }
-      const req = https.get(u, { headers: { 'User-Agent': 'Super-Desktop-Remote-Updater/1.6.0' }, timeout: 30000 }, (res) => {
+      const req = https.get(u, { headers: { 'User-Agent': `Super-Desktop-Remote-Updater/${APP_VERSION}` }, timeout: 30000 }, (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
           res.resume();
           if (redirectsLeft <= 0) return reject(new Error('Too many redirects during update download'));

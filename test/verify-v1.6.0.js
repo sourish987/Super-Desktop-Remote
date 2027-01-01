@@ -86,11 +86,15 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
   let server = null;
 
   try {
-    await test('V16-01: Version consistency (1.6.0 across package.json, package-lock.json, main.js, UI)', () => {
+    await test('V16-01: Version consistency (centralized APP_VERSION from package.json; no stale 1.5.0 identifiers)', () => {
       assert.strictEqual(pkg.version, '1.6.0');
       assert.strictEqual(lock.version, '1.6.0');
-      assert(mainSrc.includes("version: '1.6.0'"));
-      assert(mainSrc.includes("title: 'Super-Desktop-Remote v1.6.0'"));
+      assert(mainSrc.includes("const { version: APP_VERSION } = require('../../package.json');"));
+      assert(mainSrc.includes('version: APP_VERSION'));
+      assert(mainSrc.includes('title: `Super-Desktop-Remote v${APP_VERSION}`'));
+      assert(!/version:\s*'1\.5\.0'|Super-Desktop-Remote\/1\.5\.0/.test(mainSrc), 'main.js must not contain stale 1.5.0');
+      const tmSrc = fs.readFileSync(path.join(rootDir, 'src/main/tunnel-manager.js'), 'utf8');
+      assert(!/version:\s*'1\.5\.0'|Super-Desktop-Remote\/1\.5\.0/.test(tmSrc), 'tunnel-manager.js must not contain stale 1.5.0');
       assert(indexHtml.includes('<title>Super-Desktop-Remote v1.6.0</title>'));
       assert(appJs.includes("version: '1.6.0'"));
     });
