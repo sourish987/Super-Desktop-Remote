@@ -299,6 +299,46 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
       assert.strictEqual(badCheck.verificationState, VERIFICATION_STATUS.FAILED);
       assert(/failed/i.test(badCheck.detail), 'Failure detail must explain why check failed');
     });
+
+    await test('V16-12: OAuth client summary uses camelCase matching renderer UI and revoke rejects invalid IDs', () => {
+      const oDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-oauth-ui-'));
+      try {
+        const cfgStore = new ConfigStore(oDir);
+        const om = new OAuthManager(oDir, cfgStore);
+        const reg = om.registerClient({
+          client_name: 'ChatGPT Desktop Test',
+          redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+        });
+        assert.strictEqual(reg.status, 201);
+        const sum = om.getSummary();
+        assert.strictEqual(sum.clients.length, 1);
+        const c = sum.clients[0];
+        assert.strictEqual(c.clientName, 'ChatGPT Desktop Test');
+        assert.strictEqual(c.clientId, reg.body.client_id);
+        assert.deepStrictEqual(c.redirectUris, ['https://chatgpt.com/connector_platform_oauth_redirect']);
+
+        // Renderer must consume camelCase fields, never snake_case
+        const renderBlock = (appJs.match(/function renderOAuthPanel\(\)[\s\S]*?\n\}/) || [])[0] || '';
+        assert(renderBlock.includes('c.clientName'), 'renderOAuthPanel must read c.clientName');
+        assert(renderBlock.includes('c.clientId'), 'renderOAuthPanel must read c.clientId');
+        assert(renderBlock.includes('c.redirectUris'), 'renderOAuthPanel must read c.redirectUris');
+        assert(!renderBlock.includes('c.client_name'), 'renderOAuthPanel must not read c.client_name');
+        assert(!renderBlock.includes('c.client_id'), 'renderOAuthPanel must not read c.client_id');
+        assert(!renderBlock.includes('c.redirect_uris'), 'renderOAuthPanel must not read c.redirect_uris');
+
+        // Revoke rejects undefined/unknown IDs and succeeds for valid clientId
+        assert.strictEqual(om.revokeClient(undefined).ok, false);
+        assert.strictEqual(om.revokeClient('undefined').ok, false);
+        assert.strictEqual(om.revokeClient('').ok, false);
+        assert.strictEqual(om.revokeClient('sdr_cid_nonexistent').ok, false);
+        assert.strictEqual(om.getSummary().clients.length, 1, 'Invalid revoke must not alter registered clients');
+        const okRev = om.revokeClient(c.clientId);
+        assert.strictEqual(okRev.ok, true);
+        assert.strictEqual(om.getSummary().clients.length, 0);
+      } finally {
+        fs.rmSync(oDir, { recursive: true, force: true });
+      }
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

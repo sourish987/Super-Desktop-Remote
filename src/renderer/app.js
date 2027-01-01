@@ -1632,18 +1632,26 @@ function renderOAuthPanel() {
       (c) => `
       <div class="oauth-client-row">
         <div>
-          <b>${escapeHtml(c.client_name || 'OAuth Client')}</b>
-          <span class="subtitle">(${escapeHtml(c.client_id)}) · ${escapeHtml((c.redirect_uris || [])[0] || '')}</span>
+          <b>${escapeHtml(c.clientName || 'OAuth Client')}</b>
+          <span class="subtitle">(${escapeHtml(c.clientId || '')}) · ${escapeHtml((c.redirectUris || [])[0] || '')}</span>
         </div>
-        <button type="button" class="btn danger sm" data-revoke-client="${escapeHtml(c.client_id)}">Revoke</button>
+        <button type="button" class="btn danger sm" data-revoke-client="${escapeHtml(c.clientId || '')}" ${c.clientId ? '' : 'disabled'}>Revoke</button>
       </div>`
     )
     .join('');
 
   wrap.querySelectorAll('[data-revoke-client]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const cid = btn.dataset.revokeClient;
+      const cid = String(btn.dataset.revokeClient || '').trim();
+      if (!cid || cid === 'undefined' || cid === 'null') {
+        toast('Cannot revoke: missing OAuth client ID');
+        return;
+      }
       const res = await window.sdr.oauthRevokeClient(cid);
+      if (res && res.ok === false) {
+        toast(`Revoke failed: ${res.error || 'client not found'}`);
+        return;
+      }
       state.oauth = res.summary || (await window.sdr.oauthSummary());
       renderOAuthPanel();
       toast('OAuth client revoked');

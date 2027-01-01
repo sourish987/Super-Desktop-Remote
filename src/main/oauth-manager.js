@@ -701,20 +701,24 @@ class OAuthManager {
   }
 
   revokeClient(clientId) {
+    const id = typeof clientId === 'string' ? clientId.trim() : '';
+    if (!id || id === 'undefined' || id === 'null' || !this.state.clients[id]) {
+      return { ok: false, error: 'client_not_found', revokedTokens: 0 };
+    }
     let revokedTokens = 0;
     for (const [h, rec] of Object.entries(this.state.accessTokens)) {
-      if (rec.clientId === clientId) {
+      if (rec.clientId === id) {
         delete this.state.accessTokens[h];
         revokedTokens++;
       }
     }
     for (const [h, rec] of Object.entries(this.state.refreshTokens)) {
-      if (rec.clientId === clientId) {
+      if (rec.clientId === id) {
         delete this.state.refreshTokens[h];
         revokedTokens++;
       }
     }
-    delete this.state.clients[clientId];
+    delete this.state.clients[id];
     this.save();
     return { ok: true, revokedTokens };
   }
