@@ -134,15 +134,18 @@ async function main() {
     });
 
     // -----------------------------------------------------------------------
-    // Test A — Mandatory Three-Mode Initial Selection
+    // Test A — Mandatory Two-Mode Persistent Initial Selection (Quick Tunnel removed in v1.6.0)
     // -----------------------------------------------------------------------
-    await test('Test A1: Setup Wizard initial screen has exactly 3 mutually exclusive modes, none preselected', () => {
+    await test('Test A1: Setup Wizard offers exactly 2 persistent modes (none preselected) and removes Quick Tunnel UI', () => {
       const modeMatches = [...indexHtml.matchAll(/data-wiz-mode="([^"]+)"/g)].map((m) => m[1]);
       assert.deepStrictEqual(
         modeMatches,
-        ['tailscale', 'cloudflare_named', 'cloudflare_quick'],
+        ['tailscale', 'cloudflare_named'],
         `Unexpected wizard mode cards: ${JSON.stringify(modeMatches)}`
       );
+      assert(!indexHtml.includes('wiz-opt-cloudflare_quick'), 'Quick Tunnel onboarding option must be absent');
+      assert(!indexHtml.includes('wiz-flow-cloudflare_quick'), 'Quick Tunnel onboarding flow must be absent');
+      assert(!/trycloudflare\.com/i.test(indexHtml), 'trycloudflare.com must not appear in index.html');
       assert(!/class="[^"]*mode-card[^"]*active[^"]*"/.test(indexHtml), 'No mode card may be preselected with .active');
       assert(!/data-wiz-mode="[^"]*"[^>]*aria-checked="true"/.test(indexHtml), 'No mode card may have aria-checked="true"');
       assert(/id="wiz-btn-continue"[^>]*disabled/.test(indexHtml), 'Continue button must start disabled');
@@ -151,6 +154,7 @@ async function main() {
       assert(!/Skip for now/i.test(indexHtml), '"Skip for now" must be removed from index.html');
       assert(!/wiz-btn-skip/i.test(appJs), 'wiz-btn-skip must be removed from app.js');
       assert(/wizardSelectedMode\s*:\s*null/.test(appJs), 'wizardSelectedMode must initialize to null');
+      assert(mainJs.includes('Cloudflare Quick Tunnel has been removed in v1.6.0'), 'IPC tunnel:start must reject Quick Tunnel');
       // BUG-UI-001 regression: no internal "Option A/B/C" labels exposed in production UI
       assert(!/Option [ABC]\s*[—-]/i.test(indexHtml), 'Internal Option A/B/C labels must not appear in index.html');
       assert(!/Option [ABC]\s*[—-]/i.test(appJs), 'Internal Option A/B/C labels must not appear in app.js');
@@ -210,7 +214,7 @@ async function main() {
       );
       assert.strictEqual(tm.modeStates[TUNNEL_MODES.TAILSCALE].state, TUNNEL_STATES.READY);
       assert.notStrictEqual(tm.modeStates[TUNNEL_MODES.CLOUDFLARE_NAMED].state, TUNNEL_STATES.READY);
-      assert.notStrictEqual(tm.modeStates[TUNNEL_MODES.CLOUDFLARE_QUICK].state, TUNNEL_STATES.READY);
+      assert(!Object.prototype.hasOwnProperty.call(tm.getStatus().modes, 'cloudflare_quick'), 'cloudflare_quick must not appear in status.modes');
     });
 
     // -----------------------------------------------------------------------
@@ -266,30 +270,39 @@ async function main() {
     });
 
     // -----------------------------------------------------------------------
-    // Test D — Cloudflare Quick Tunnel Independence
+    // Test D — Quick Tunnel Removal & Legacy Config Migration (v1.6.0)
     // -----------------------------------------------------------------------
-    await test('Test D: Cloudflare Quick Tunnel needs NO login, NO Tailscale, captures session & validates MCP', async () => {
-      assert.strictEqual(evaluateCloudflareQuickState({ installed: false }), TUNNEL_STATES.NOT_INSTALLED);
-      assert.strictEqual(evaluateCloudflareQuickState({ installed: true, processRunning: false }), TUNNEL_STATES.INSTALLED);
-      assert.strictEqual(evaluateCloudflareQuickState({ installed: true, processRunning: true, endpointUrl: null }), TUNNEL_STATES.ACTIVATING);
-      assert.strictEqual(
-        evaluateCloudflareQuickState({ installed: true, processRunning: true, endpointUrl: 'https://quick-test.trycloudflare.com/mcp' }),
-        TUNNEL_STATES.ACTIVE
-      );
+    await test('Test D: Quick Tunnel startup is rejected and legacy config migrates safely preserving user state', async () => {
+      await assert.rejects(() => tm.startCloudflareQuick(18789), /removed in v1\.6\.0/i);
+      const prereqs = tm.buildAuthoritativePrereqs();
+      assert(!prereqs.some((p) => p.id === 'cloudflare_quick'), 'cloudflare_quick must not appear in prereqs');
 
-      tm.modeStates[TUNNEL_MODES.CLOUDFLARE_QUICK].endpointUrl = localMcpUrl;
-      const res = await tm.testMcpEndpoint(localMcpUrl, testToken, true, TUNNEL_MODES.CLOUDFLARE_QUICK);
-      assert.strictEqual(res.ok, true);
-      assert.strictEqual(
-        evaluateCloudflareQuickState({
-          installed: true,
-          processRunning: true,
-          endpointUrl: localMcpUrl,
-          validation: res,
-        }),
-        TUNNEL_STATES.READY
-      );
-      assert(/cfQuickSessionStartedAt/.test(tunnelMgrJs), 'Quick Tunnel must track session timestamp');
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-v140-mig-'));
+      try {
+        fs.writeFileSync(
+          path.join(migDir, 'config.json'),
+          JSON.stringify({
+            port: 8787,
+            authToken: 'sdr_v140_keep_token',
+            oauthOwnerCode: 'sdr_owner_keep_code',
+            preferredProvider: 'cloudflare_quick',
+            onboardingMode: 'cloudflare_quick',
+            allowedRoots: ['C:\\KeepRoot'],
+            permissions: { ...DEFAULT_PERMISSIONS, fs_delete: true },
+          }),
+          'utf8'
+        );
+        const migrated = new ConfigStore(migDir).get();
+        assert.strictEqual(migrated.preferredProvider, null);
+        assert.strictEqual(migrated.onboardingMode, null);
+        assert.strictEqual(migrated.migratedFromQuickTunnel, true);
+        assert.strictEqual(migrated.authToken, 'sdr_v140_keep_token');
+        assert.strictEqual(migrated.oauthOwnerCode, 'sdr_owner_keep_code');
+        assert.deepStrictEqual(migrated.allowedRoots, ['C:\\KeepRoot']);
+        assert.strictEqual(migrated.permissions.fs_delete, true);
+      } finally {
+        fs.rmSync(migDir, { recursive: true, force: true });
+      }
     });
 
     // -----------------------------------------------------------------------
@@ -343,14 +356,16 @@ async function main() {
         `http://127.0.0.1:${badPort}/mcp`,
         testToken,
         true,
-        TUNNEL_MODES.CLOUDFLARE_QUICK
+        TUNNEL_MODES.CLOUDFLARE_NAMED
       );
       assert.strictEqual(badMcpRes.healthOk, true);
       assert.strictEqual(badMcpRes.initializeOk, false);
       assert.strictEqual(badMcpRes.ok, false);
-      const s5 = evaluateCloudflareQuickState({
+      const s5 = evaluateCloudflareNamedState({
         installed: true,
-        processRunning: true,
+        authenticated: true,
+        tunnelConfigured: true,
+        tunnelRunning: true,
         endpointUrl: `http://127.0.0.1:${badPort}/mcp`,
         validation: badMcpRes,
       });
@@ -381,25 +396,25 @@ async function main() {
       assert.strictEqual(evaluateCloudflareNamedState({ installed: true, authenticated: true, tunnelConfigured: true, tunnelRunning: false, lastError: 'DNS route error' }), TUNNEL_STATES.FAILED);
       assert.strictEqual(evaluateCloudflareQuickState({ installed: true, processRunning: false, lastError: 'binary exited' }), TUNNEL_STATES.FAILED);
 
-      const cancelStatus = await tm.cancelOnboarding(TUNNEL_MODES.CLOUDFLARE_QUICK);
+      const cancelStatus = await tm.cancelOnboarding(TUNNEL_MODES.CLOUDFLARE_NAMED);
       assert(cancelStatus && cancelStatus.modes, 'cancelOnboarding must return status snapshot with modes');
       const afterRestart = new ConfigStore(tmpDir).get();
       assert.strictEqual(afterRestart.setupComplete, false, 'Cancelled/interrupted setup must remain setupComplete: false on restart');
     });
 
     // -----------------------------------------------------------------------
-    // Test G — Existing Features, 3-Mode Dashboard & Packaging Regression
+    // Test G — Existing Features, 2-Mode Persistent Dashboard & Packaging Regression
     // -----------------------------------------------------------------------
-    await test('Test G: Dashboard supports all 3 modes, 20 permissions, 25 tools, valid SemVer & custom icons', () => {
+    await test('Test G: Dashboard supports 2 persistent modes (no Quick Tunnel), 20 permissions, 25 tools, valid SemVer & custom icons', () => {
       assert(/^\d+\.\d+\.\d+$/.test(pkg.version));
       assert.strictEqual(Object.keys(DEFAULT_PERMISSIONS).length, 20);
       assert.strictEqual(TOOL_DEFS.length, 25);
       assert(/id="card-provider-tailscale"/.test(indexHtml));
       assert(/id="card-provider-cloudflare_named"/.test(indexHtml));
-      assert(/id="card-provider-cloudflare_quick"/.test(indexHtml));
+      assert(!/id="card-provider-cloudflare_quick"/.test(indexHtml), 'Quick Tunnel card must be removed');
       assert(/id="panel-tailscale"/.test(indexHtml));
       assert(/id="panel-cloudflare_named"/.test(indexHtml));
-      assert(/id="panel-cloudflare_quick"/.test(indexHtml));
+      assert(!/id="panel-cloudflare_quick"/.test(indexHtml), 'Quick Tunnel panel must be removed');
       assert(fs.existsSync(path.join(rootDir, 'assets/icon.ico')), 'assets/icon.ico must exist');
       assert(fs.existsSync(path.join(rootDir, 'assets/icon.png')), 'assets/icon.png must exist');
       assert.strictEqual(pkg.build.win.signExecutable, false);

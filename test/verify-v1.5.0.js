@@ -36,6 +36,7 @@ const {
 
 const rootDir = path.join(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
 const indexHtml = fs.readFileSync(path.join(rootDir, 'src/renderer/index.html'), 'utf8');
 const appJs = fs.readFileSync(path.join(rootDir, 'src/renderer/app.js'), 'utf8');
 
@@ -97,7 +98,8 @@ async function main() {
       assert(!/Option C\s*[—-]/i.test(indexHtml), 'Option C must not appear in index.html');
       assert(!/Dual Tunnel/i.test(indexHtml), 'Dual Tunnel terminology must be removed from index.html');
       assert(!/dual tunnels/i.test(pkg.description), 'dual tunnels must be removed from package.json');
-      assert.strictEqual(pkg.version, '1.5.0');
+      assert(/^\d+\.\d+\.\d+$/.test(pkg.version), 'package.json version must be valid SemVer');
+      assert.strictEqual(pkg.version, lock.version, 'package.json and package-lock.json versions must match');
     });
 
     await test('UI-2: All 14 tunnel states map to human-readable labels (zero raw UPPERCASE enums)', () => {
@@ -365,7 +367,7 @@ async function main() {
         { Authorization: `Bearer ${tokRes.json.access_token}` }
       );
       assert.strictEqual(initRes.status, 200);
-      assert.strictEqual(initRes.json.result.serverInfo.version, '1.5.0');
+      assert.strictEqual(initRes.json.result.serverInfo.version, pkg.version);
 
       const listRes = await httpRequest(
         mcpUrl,
