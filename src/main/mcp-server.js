@@ -205,8 +205,8 @@ class McpHttpServer {
     return text ? JSON.parse(text) : {};
   }
 
-  async readFormOrJsonBody(req) {
-    const text = await this.readRawBody(req);
+  async readFormOrJsonBody(req, maxBytes = 16 * 1024) {
+    const text = await this.readRawBody(req, maxBytes);
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     if (ct.includes('application/x-www-form-urlencoded')) {
       const params = new URLSearchParams(text);
@@ -374,7 +374,7 @@ class McpHttpServer {
       }
       if (req.method === 'POST') {
         try {
-          const form = await this.readFormOrJsonBody(req);
+          const form = await this.readFormOrJsonBody(req, 16 * 1024);
           const out = this.oauthManager.handleAuthorizeDecision(form, origin);
           if (out.status === 302 && out.location) {
             res.writeHead(302, { Location: out.location, 'Cache-Control': 'no-store' });
@@ -386,28 +386,30 @@ class McpHttpServer {
             this.sendJson(req, res, out.status || 400, { error: out.error, error_description: out.desc }, liveCfg);
           }
         } catch (err) {
-          this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+          const status = err.statusCode === 413 ? 413 : 400;
+          this.sendJson(req, res, status, { error: status === 413 ? 'payload_too_large' : 'invalid_request', error_description: err.message }, liveCfg);
         }
         return true;
       }
     }
 
-    // OAuth 2.1 Token Endpoint
+    // OAuth 2.1 Token Endpoint (16 KB cap)
     if (req.method === 'POST' && pathname === '/oauth/token') {
       try {
-        const body = await this.readFormOrJsonBody(req);
+        const body = await this.readFormOrJsonBody(req, 16 * 1024);
         const out = this.oauthManager.handleTokenRequest(body, req.headers['authorization'], origin);
         this.sendJson(req, res, out.status, out.body, liveCfg, null, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
       } catch (err) {
-        this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+        const status = err.statusCode === 413 ? 413 : 400;
+        this.sendJson(req, res, status, { error: status === 413 ? 'payload_too_large' : 'invalid_request', error_description: err.message }, liveCfg);
       }
       return true;
     }
 
-    // RFC 7009 Revocation Endpoint (P0-07: require client auth & ownership check)
+    // RFC 7009 Revocation Endpoint (8 KB cap; P0-07: require client auth & ownership check)
     if (req.method === 'POST' && pathname === '/oauth/revoke') {
       try {
-        const body = await this.readFormOrJsonBody(req);
+        const body = await this.readFormOrJsonBody(req, 8 * 1024);
         const authRes = this.oauthManager.authenticateClient(body, req.headers['authorization']);
         if (!authRes.ok) {
           this.sendJson(req, res, 401, { error: authRes.error, error_description: authRes.desc }, liveCfg);
@@ -422,7 +424,8 @@ class McpHttpServer {
         }
         this.sendJson(req, res, 200, { ok: true }, liveCfg);
       } catch (err) {
-        this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+        const status = err.statusCode === 413 ? 413 : 400;
+        this.sendJson(req, res, status, { error: status === 413 ? 'payload_too_large' : 'invalid_request', error_description: err.message }, liveCfg);
       }
       return true;
     }

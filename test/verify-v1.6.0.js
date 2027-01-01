@@ -625,6 +625,40 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
         fs.rmSync(uDir, { recursive: true, force: true });
       }
     });
+
+    await test('V16-19: OAuth POST routes enforce route-specific body limits (413) and reject malformed payloads (400)', async () => {
+      // Oversized payloads rejected with HTTP 413
+      const authBig = await httpReq(`${baseUrl}/oauth/authorize`, 'POST', `x=${'a'.repeat(17 * 1024)}`, {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      });
+      assert.strictEqual(authBig.status, 413);
+      assert.strictEqual(authBig.json.error, 'payload_too_large');
+
+      const tokBig = await httpReq(`${baseUrl}/oauth/token`, 'POST', `x=${'b'.repeat(17 * 1024)}`, {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      });
+      assert.strictEqual(tokBig.status, 413);
+      assert.strictEqual(tokBig.json.error, 'payload_too_large');
+
+      const revBig = await httpReq(`${baseUrl}/oauth/revoke`, 'POST', `token=${'c'.repeat(9 * 1024)}`, {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      });
+      assert.strictEqual(revBig.status, 413);
+      assert.strictEqual(revBig.json.error, 'payload_too_large');
+
+      // Malformed JSON rejected with HTTP 400
+      const badJson = await httpReq(`${baseUrl}/oauth/token`, 'POST', '{bad-json', {
+        'Content-Type': 'application/json',
+      });
+      assert.strictEqual(badJson.status, 400);
+      assert.strictEqual(badJson.json.error, 'invalid_request');
+
+      // Normal-sized request reaches route validation (401 invalid_client, not 413)
+      const normalRev = await httpReq(`${baseUrl}/oauth/revoke`, 'POST', 'token=sample&client_id=unknown', {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      });
+      assert.strictEqual(normalRev.status, 401);
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
