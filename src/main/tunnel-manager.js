@@ -32,6 +32,73 @@ const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
 const SAFE_TUNNEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$/;
 const SAFE_HOSTNAME_RE = /^(?=.{4,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
 
+function redactText(msg) {
+  return typeof eventBus.redact === 'function' ? eventBus.redact(String(msg || '')) : String(msg || '');
+}
+
+function isUnknownFlagError(res) {
+  const txt = `${res?.stderr || ''}\n${res?.stdout || ''}`;
+  return /flag provided but not defined|unknown flag|unrecognized option/i.test(txt);
+}
+
+/**
+ * Parses `tailscale funnel status --json` output into:
+ *  - 'active'       (explicit AllowFunnel entry === true)
+ *  - 'inactive'     (exit 0, valid JSON object, no AllowFunnel entry === true)
+ *  - 'inconclusive' (error, timeout, malformed JSON, unexpected shape)
+ */
+function parseTailscaleFunnelJson(res) {
+  if (!res || !res.ok) {
+    return { state: 'inconclusive', source: 'json', detail: redactText(res?.stderr || res?.error || `exit code ${res?.code}`) };
+  }
+  const raw = String(res.stdout || '').trim();
+  if (!raw) {
+    return { state: 'inconclusive', source: 'json', detail: 'Empty JSON response from tailscale funnel status --json' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return { state: 'inconclusive', source: 'json', detail: `Malformed JSON from tailscale funnel status: ${err.message}` };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { state: 'inconclusive', source: 'json', detail: 'Unexpected JSON schema from tailscale funnel status' };
+  }
+  const allowFunnel = parsed.AllowFunnel;
+  if (allowFunnel && typeof allowFunnel === 'object' && !Array.isArray(allowFunnel)) {
+    const activeEntries = Object.entries(allowFunnel).filter(([, enabled]) => enabled === true);
+    if (activeEntries.length > 0) {
+      return {
+        state: 'active',
+        source: 'json',
+        detail: `Funnel active for: ${activeEntries.map(([k]) => k).join(', ')}`,
+      };
+    }
+    return { state: 'inactive', source: 'json', detail: 'AllowFunnel has no active public entries' };
+  }
+  if (allowFunnel === undefined || allowFunnel === null) {
+    return { state: 'inactive', source: 'json', detail: 'No AllowFunnel entries present' };
+  }
+  return { state: 'inconclusive', source: 'json', detail: 'Unexpected AllowFunnel value in JSON status' };
+}
+
+/**
+ * Strict text fallback (only used when older tailscale CLI rejects --json).
+ */
+function parseTailscaleFunnelText(res) {
+  if (!res || !res.ok) {
+    return { state: 'inconclusive', source: 'text', detail: redactText(res?.stderr || res?.error || `exit code ${res?.code}`) };
+  }
+  const out = String(res.stdout || '').trim();
+  if (/Funnel on/i.test(out)) {
+    return { state: 'active', source: 'text', detail: 'Funnel reported ON in status output' };
+  }
+  if (/No serve config|Funnel off/i.test(out) && !/https:\/\//i.test(out)) {
+    return { state: 'inactive', source: 'text', detail: 'No active Funnel configuration reported' };
+  }
+  return { state: 'inconclusive', source: 'text', detail: `Unrecognized tailscale funnel status output: ${redactText(out.slice(0, 120))}` };
+}
+
 function execFilePromise(file, args = [], timeout = 12000) {
   return new Promise((resolve) => {
     execFile(file, args, { windowsHide: true, timeout }, (err, stdout, stderr) => {
@@ -40,6 +107,8 @@ function execFilePromise(file, args = [], timeout = 12000) {
         code: err && typeof err.code === 'number' ? err.code : err ? 1 : 0,
         stdout: (stdout || '').trim(),
         stderr: (stderr || '').trim(),
+        timedOut: Boolean(err && err.killed && /ETIMEDOUT/i.test(String(err.code || '')) || err && err.killed),
+        spawnError: Boolean(err && typeof err.code === 'string' && !/ETIMEDOUT/i.test(err.code)),
         error: err ? err.message : null,
       });
     });
@@ -122,13 +191,18 @@ function httpRequestJson(targetUrl, method = 'GET', bodyObj = null, headers = {}
 }
 
 class TunnelManager {
-  constructor(userDataPath) {
+  constructor(userDataPath, opts = {}) {
     this.userDataPath = userDataPath;
     this.binDir = path.join(userDataPath, 'bin');
     this.localCloudflared = path.join(this.binDir, 'cloudflared.exe');
     this.namedConfigPath = path.join(userDataPath, 'cloudflared-named.yml');
+    this._execFileFn = opts.execFileFn || null;
+    this._spawnFn = opts.spawnFn || spawn;
+    this._activeCliProcs = new Set();
+    this._tailscaleOpPromise = Promise.resolve();
+    this._tailscaleActiveOp = null;
 
-    this.activeProvider = null; // 'tailscale' | 'cloudflare_named' | 'cloudflare_quick' | null
+    this.activeProvider = null; // 'tailscale' | 'cloudflare_named' | null
     this.publicUrl = null;
     this.running = false;
     this.lastKnownTailscalePath = null;
@@ -391,102 +465,304 @@ class TunnelManager {
     return res;
   }
 
-  async startTailscaleFunnel(port, authToken = '', requireAuth = true, opts = {}) {
-    const slot = this.modeStates.tailscale;
-    slot.lastError = null;
-    slot.wasStopped = false;
-    slot.validation = null;
-
-    const ts = await this.getTailscaleInfo();
-    if (!ts.installed) {
-      slot.state = TUNNEL_STATES.NOT_INSTALLED;
-      slot.lastError = 'Tailscale is not installed yet.';
-      throw new Error(slot.lastError);
+  _execTrackedFile(file, args = [], { timeoutMs = 12000, signal = null } = {}) {
+    if (this._execFileFn) {
+      return Promise.resolve().then(() => this._execFileFn(file, args, { timeoutMs, signal }));
     }
-    if (!ts.authenticated) {
-      slot.state = TUNNEL_STATES.AUTHENTICATION_REQUIRED;
-      slot.lastError = 'Tailscale account authentication is required before activating Funnel.';
-      throw new Error(slot.lastError);
-    }
-    if (!ts.connected || !ts.dnsName) {
-      slot.state = TUNNEL_STATES.AUTHENTICATED;
-      slot.lastError = 'This Windows PC is not connected to your Tailnet yet.';
-      throw new Error(slot.lastError);
-    }
+    return new Promise((resolve) => {
+      if (signal && signal.aborted) {
+        return resolve({ ok: false, code: 1, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true, spawnError: false, error: 'Aborted before execution' });
+      }
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let timer = null;
+      let child = null;
 
-    // Stop other active local tunnels cleanly (never corrupting their saved config)
-    await this.stopCloudflareQuick();
-    await this.stopCloudflareNamed();
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        if (child) this._activeCliProcs.delete(child);
+        resolve(res);
+      };
 
-    slot.inFlightAction = 'activating';
-    slot.state = TUNNEL_STATES.ACTIVATING;
-    this.activeProvider = TUNNEL_MODES.TAILSCALE;
-    eventBus.emit('tunnel_status', this.getStatus());
+      const terminateChild = () => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) return;
+        try { child.kill(); } catch {}
+        if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+          try {
+            const killer = execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 2500 }, () => {});
+            if (killer && typeof killer.unref === 'function') killer.unref();
+          } catch {}
+        }
+      };
 
-    eventBus.log('info', 'tailscale', `Activating permanent Tailscale Funnel -> http://127.0.0.1:${port}`);
-    const res = await execFilePromise(ts.path, ['funnel', '--bg', String(Number(port))], 15000);
-    if (!res.ok) {
-      const msg = res.stderr || res.stdout || 'Tailscale Funnel could not start.';
-      slot.inFlightAction = null;
-      slot.lastError = msg;
-      slot.state = TUNNEL_STATES.FAILED;
-      this.running = false;
-      this.publicUrl = null;
-      eventBus.log('error', 'tailscale', `Funnel activation failed: ${msg}`);
-      eventBus.emit('tunnel_status', this.getStatus());
-      throw new Error(msg);
-    }
+      const onAbort = signal
+        ? () => {
+            aborted = true;
+            terminateChild();
+          }
+        : null;
+      if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
 
-    const publicBase = `https://${ts.dnsName}`;
-    const mcpUrl = `${publicBase}/mcp`;
-    this.publicUrl = publicBase;
-    this.running = true;
-    this.tailscaleStartedByApp = true;
-    slot.endpointUrl = mcpUrl;
-    slot.inFlightAction = 'validating';
-    slot.state = TUNNEL_STATES.VALIDATING;
-    eventBus.emit('tunnel_status', this.getStatus());
+      try {
+        child = execFile(file, args, { windowsHide: true }, (err, stdout, stderr) => {
+          const isSpawnErr = Boolean(err && typeof err.code === 'string' && err.code !== 'ETIMEDOUT');
+          finish({
+            ok: !err && !timedOut && !aborted,
+            code: err && typeof err.code === 'number' ? err.code : (err ? 1 : 0),
+            signal: err ? (err.signal || null) : null,
+            stdout: String(stdout || '').trim(),
+            stderr: String(stderr || '').trim(),
+            timedOut,
+            aborted,
+            spawnError: isSpawnErr,
+            error: timedOut
+              ? `Command timed out after ${timeoutMs}ms`
+              : aborted
+                ? 'Command aborted during shutdown'
+                : (err ? err.message : null),
+          });
+        });
+      } catch (err) {
+        return finish({
+          ok: false,
+          code: 1,
+          signal: null,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          aborted: false,
+          spawnError: true,
+          error: err.message,
+        });
+      }
 
-    const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.TAILSCALE, opts);
-    slot.inFlightAction = null;
-    slot.validation = check;
-    if (isValidationPassed(check)) {
-      slot.state = TUNNEL_STATES.READY;
-      slot.lastError = null;
-      eventBus.log('info', 'tailscale', `Tailscale Funnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
-    } else if (isValidationTimedOut(check)) {
-      slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
-      slot.lastError = check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reinstalling.';
-      eventBus.log('warn', 'tailscale', slot.lastError);
-    } else {
-      slot.state = TUNNEL_STATES.FAILED;
-      slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
-      eventBus.log('error', 'tailscale', slot.lastError);
-    }
-    eventBus.emit('tunnel_status', this.getStatus());
-    return this.getStatus();
+      if (child) this._activeCliProcs.add(child);
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+        // Bounded safety settle in case OS ignores kill
+        const safety = setTimeout(() => {
+          finish({
+            ok: false,
+            code: 1,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            timedOut: true,
+            aborted,
+            spawnError: false,
+            error: `Command timed out after ${timeoutMs}ms (child exit unconfirmed)`,
+          });
+        }, 1500);
+        if (safety && typeof safety.unref === 'function') safety.unref();
+      }, Math.max(100, Number(timeoutMs) || 12000));
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    });
   }
 
-  async stopTailscaleFunnel() {
-    const slot = this.modeStates.tailscale;
-    const tsPath = await this.resolveTailscale();
-    if (tsPath) {
-      await execFilePromise(tsPath, ['funnel', '--https=443', 'off'], 8000);
+  abortActiveCliProcesses() {
+    let attempted = 0;
+    for (const child of Array.from(this._activeCliProcs)) {
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        this._activeCliProcs.delete(child);
+        continue;
+      }
+      attempted++;
+      try { child.kill(); } catch {}
+      if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          const killer = execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 2500 }, () => {});
+          if (killer && typeof killer.unref === 'function') killer.unref();
+        } catch {}
+      }
     }
-    slot.inFlightAction = null;
-    slot.validation = null;
-    slot.endpointUrl = null;
-    slot.wasStopped = true;
-    slot.state = TUNNEL_STATES.STOPPED;
-    if (this.activeProvider === TUNNEL_MODES.TAILSCALE) {
-      this.running = false;
-      this.activeProvider = null;
-      this.publicUrl = null;
+    return { attempted, remaining: this._activeCliProcs.size };
+  }
+
+  _withTailscaleLock(fn) {
+    const run = this._tailscaleOpPromise.then(fn, fn);
+    this._tailscaleOpPromise = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async _verifyTailscaleFunnelStatus(tsPath, { timeoutMs = 6000, signal = null } = {}) {
+    const jsonRes = await this._execTrackedFile(tsPath, ['funnel', 'status', '--json'], { timeoutMs, signal });
+    if (isUnknownFlagError(jsonRes)) {
+      const textRes = await this._execTrackedFile(tsPath, ['funnel', 'status'], { timeoutMs, signal });
+      return parseTailscaleFunnelText(textRes);
     }
-    this.tailscaleStartedByApp = false;
-    eventBus.log('info', 'tailscale', 'Tailscale Funnel disabled.');
-    eventBus.emit('tunnel_status', this.getStatus());
-    return this.getStatus();
+    return parseTailscaleFunnelJson(jsonRes);
+  }
+
+  async startTailscaleFunnel(port, authToken = '', requireAuth = true, opts = {}) {
+    return this._withTailscaleLock(async () => {
+      const slot = this.modeStates.tailscale;
+      slot.lastError = null;
+      slot.wasStopped = false;
+      slot.validation = null;
+
+      const ts = await this.getTailscaleInfo();
+      if (!ts.installed) {
+        slot.state = TUNNEL_STATES.NOT_INSTALLED;
+        slot.lastError = 'Tailscale is not installed yet.';
+        throw new Error(slot.lastError);
+      }
+      if (!ts.authenticated) {
+        slot.state = TUNNEL_STATES.AUTHENTICATION_REQUIRED;
+        slot.lastError = 'Tailscale account authentication is required before activating Funnel.';
+        throw new Error(slot.lastError);
+      }
+      if (!ts.connected || !ts.dnsName) {
+        slot.state = TUNNEL_STATES.AUTHENTICATED;
+        slot.lastError = 'This Windows PC is not connected to your Tailnet yet.';
+        throw new Error(slot.lastError);
+      }
+
+      // Stop other active local tunnels cleanly (never corrupting their saved config)
+      await this.stopCloudflareQuick();
+      await this.stopCloudflareNamed();
+
+      slot.inFlightAction = 'activating';
+      slot.state = TUNNEL_STATES.ACTIVATING;
+      this.activeProvider = TUNNEL_MODES.TAILSCALE;
+      eventBus.emit('tunnel_status', this.getStatus());
+
+      eventBus.log('info', 'tailscale', `Activating permanent Tailscale Funnel -> http://127.0.0.1:${port}`);
+      const res = await this._execTrackedFile(ts.path, ['funnel', '--bg', String(Number(port))], { timeoutMs: 15000 });
+      if (!res.ok) {
+        const msg = redactText(res.stderr || res.stdout || res.error || 'Tailscale Funnel could not start.');
+        slot.inFlightAction = null;
+        slot.lastError = msg;
+        slot.state = TUNNEL_STATES.FAILED;
+        this.running = false;
+        this.publicUrl = null;
+        eventBus.log('error', 'tailscale', `Funnel activation failed: ${msg}`);
+        eventBus.emit('tunnel_status', this.getStatus());
+        throw new Error(msg);
+      }
+
+      const publicBase = `https://${ts.dnsName}`;
+      const mcpUrl = `${publicBase}/mcp`;
+      this.publicUrl = publicBase;
+      this.running = true;
+      this.tailscaleStartedByApp = true;
+      slot.endpointUrl = mcpUrl;
+      slot.inFlightAction = 'validating';
+      slot.state = TUNNEL_STATES.VALIDATING;
+      eventBus.emit('tunnel_status', this.getStatus());
+
+      const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.TAILSCALE, opts);
+      slot.inFlightAction = null;
+      slot.validation = check;
+      if (isValidationPassed(check)) {
+        slot.state = TUNNEL_STATES.READY;
+        slot.lastError = null;
+        eventBus.log('info', 'tailscale', `Tailscale Funnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
+      } else if (isValidationTimedOut(check)) {
+        slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+        slot.lastError = redactText(check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reinstalling.');
+        eventBus.log('warn', 'tailscale', slot.lastError);
+      } else {
+        slot.state = TUNNEL_STATES.FAILED;
+        slot.lastError = redactText(`Endpoint validation failed: ${check.error || 'MCP check did not pass'}`);
+        eventBus.log('error', 'tailscale', slot.lastError);
+      }
+      eventBus.emit('tunnel_status', this.getStatus());
+      return this.getStatus();
+    });
+  }
+
+  async stopTailscaleFunnel({ timeoutMs = 8000, statusTimeoutMs = 6000, signal = null } = {}) {
+    return this._withTailscaleLock(async () => {
+      const slot = this.modeStates.tailscale;
+      const mayBeActive = Boolean(
+        this.tailscaleStartedByApp ||
+        slot.endpointUrl ||
+        this.activeProvider === TUNNEL_MODES.TAILSCALE
+      );
+
+      const tsPath = await this.resolveTailscale();
+      if (!tsPath) {
+        if (mayBeActive) {
+          const msg = 'Tailscale binary not found; cannot confirm Funnel is stopped.';
+          slot.inFlightAction = null;
+          slot.lastError = msg;
+          slot.state = TUNNEL_STATES.FAILED;
+          eventBus.log('error', 'tailscale', msg);
+          eventBus.emit('tunnel_status', this.getStatus());
+          return { ...this.getStatus(), stopOk: false, stopError: msg };
+        }
+        slot.inFlightAction = null;
+        slot.validation = null;
+        slot.wasStopped = true;
+        slot.state = TUNNEL_STATES.NOT_INSTALLED;
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: true };
+      }
+
+      // 1. Execute Funnel off command and inspect exit code, stderr, timeout, spawn error
+      const stopRes = await this._execTrackedFile(tsPath, ['funnel', '--https=443', 'off'], { timeoutMs, signal });
+      if (!stopRes.ok) {
+        const reason = stopRes.timedOut
+          ? `Tailscale Funnel stop timed out after ${timeoutMs}ms`
+          : stopRes.aborted
+            ? 'Tailscale Funnel stop aborted before completion'
+            : stopRes.spawnError
+              ? `Failed to execute tailscale CLI: ${stopRes.error || 'spawn error'}`
+              : `tailscale funnel off exited with code ${stopRes.code}: ${stopRes.stderr || stopRes.stdout || stopRes.error || 'unknown error'}`;
+        const safeMsg = redactText(reason);
+        slot.inFlightAction = null;
+        slot.lastError = safeMsg;
+        slot.state = TUNNEL_STATES.FAILED;
+        eventBus.log('error', 'tailscale', `Tailscale Funnel stop FAILED (preserving active state): ${safeMsg}`);
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: false, stopError: safeMsg };
+      }
+
+      // 2. Independently verify actual Funnel status (JSON primary, strict text fallback)
+      const verified = await this._verifyTailscaleFunnelStatus(tsPath, { timeoutMs: statusTimeoutMs, signal });
+      if (verified.state === 'active') {
+        const msg = redactText(`Tailscale Funnel is still active after stop command (${verified.detail}).`);
+        slot.inFlightAction = null;
+        slot.lastError = msg;
+        slot.state = TUNNEL_STATES.ACTIVE;
+        eventBus.log('error', 'tailscale', msg);
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: false, stopError: msg };
+      }
+      if (verified.state !== 'inactive') {
+        const msg = redactText(`Could not confirm Tailscale Funnel stopped (${verified.detail}).`);
+        slot.inFlightAction = null;
+        slot.lastError = msg;
+        slot.state = TUNNEL_STATES.FAILED;
+        eventBus.log('error', 'tailscale', msg);
+        eventBus.emit('tunnel_status', this.getStatus());
+        return { ...this.getStatus(), stopOk: false, stopError: msg };
+      }
+
+      // 3. Only now confirm STOPPED and clear URL/state
+      slot.inFlightAction = null;
+      slot.validation = null;
+      slot.endpointUrl = null;
+      slot.lastError = null;
+      slot.wasStopped = true;
+      slot.state = TUNNEL_STATES.STOPPED;
+      if (this.activeProvider === TUNNEL_MODES.TAILSCALE) {
+        this.running = false;
+        this.activeProvider = null;
+        this.publicUrl = null;
+      }
+      this.tailscaleStartedByApp = false;
+      eventBus.log('info', 'tailscale', `Tailscale Funnel disabled and verified inactive (${verified.source}).`);
+      eventBus.emit('tunnel_status', this.getStatus());
+      return { ...this.getStatus(), stopOk: true };
+    });
   }
 
   /* ================= SHARED CLOUDFLARED BINARY (OPTIONS B & C) ================= */
@@ -1332,3 +1608,5 @@ class TunnelManager {
 }
 
 module.exports = TunnelManager;
+module.exports.parseTailscaleFunnelJson = parseTailscaleFunnelJson;
+module.exports.parseTailscaleFunnelText = parseTailscaleFunnelText;
