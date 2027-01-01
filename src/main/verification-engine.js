@@ -143,7 +143,7 @@ class VerificationEngine {
         : 'Authentication credentials require initialization',
     });
 
-    // 6. Tunnel Prerequisites (actual usability check, not just file existence)
+    // 6. Tunnel Prerequisites (actual usability check, using TunnelManager `path` contract)
     let tunnelDetail = 'No persistent tunnel provider installed yet (can be installed automatically in Step 3)';
     let tunnelCompat = COMPAT_RESULT.ACTION_REQUIRED;
     let tunnelVerState = VERIFICATION_STATUS.REQUIRES_USER_ACTION;
@@ -151,8 +151,14 @@ class VerificationEngine {
       try {
         const tsInfo = await this.tunnelManager.getTailscaleInfo();
         const cfnInfo = await this.tunnelManager.getCloudflareNamedInfo(cfg.cloudflareNamed || {});
-        const tsUsable = tsInfo && tsInfo.installed ? await probeBinaryVersion(tsInfo.binaryPath || 'tailscale', ['version']) : { usable: false };
-        const cfUsable = cfnInfo && cfnInfo.installed ? await probeBinaryVersion(cfnInfo.binaryPath, ['--version']) : { usable: false };
+        const tsPath = tsInfo && tsInfo.installed ? String(tsInfo.path || '').trim() : '';
+        const cfPath = cfnInfo && cfnInfo.installed ? String(cfnInfo.path || '').trim() : '';
+        const tsUsable = tsPath
+          ? await probeBinaryVersion(tsPath, ['version'])
+          : (tsInfo && tsInfo.installed ? { usable: false, error: 'Tailscale path missing' } : { usable: false, error: null });
+        const cfUsable = cfPath
+          ? await probeBinaryVersion(cfPath, ['--version'])
+          : (cfnInfo && cfnInfo.installed ? { usable: false, error: 'cloudflared path missing' } : { usable: false, error: null });
         if (tsUsable.usable || cfUsable.usable) {
           const readyNames = [];
           if (tsUsable.usable) readyNames.push(`Tailscale (${tsUsable.version})`);
@@ -160,6 +166,15 @@ class VerificationEngine {
           tunnelCompat = COMPAT_RESULT.READY;
           tunnelVerState = VERIFICATION_STATUS.VERIFIED;
           tunnelDetail = `Verified usable: ${readyNames.join(', ')}`;
+        } else {
+          const failures = [];
+          if (tsInfo && tsInfo.installed && tsUsable.error) failures.push(`Tailscale: ${tsUsable.error}`);
+          if (cfnInfo && cfnInfo.installed && cfUsable.error) failures.push(`cloudflared: ${cfUsable.error}`);
+          if (failures.length > 0) {
+            tunnelCompat = COMPAT_RESULT.ACTION_REQUIRED;
+            tunnelVerState = VERIFICATION_STATUS.FAILED;
+            tunnelDetail = `Tunnel binary check failed — ${failures.join('; ')}`;
+          }
         }
       } catch (err) {
         tunnelDetail = `Prerequisite probe error: ${err.message}`;

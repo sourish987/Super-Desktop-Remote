@@ -258,6 +258,47 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
       assert(preloadSrc.includes("ipcRenderer.invoke('compat:check')"));
       assert(preloadSrc.includes("ipcRenderer.invoke('update:check')"));
     });
+
+    await test('V16-11: VerificationEngine uses TunnelManager `path` contract and fails closed on missing/broken binary', async () => {
+      const cfgStore = new ConfigStore(tmpDir);
+      // 1. Verify actual TunnelManager return shape keys (`path`, not `binaryPath`)
+      const TunnelManager = require('../src/main/tunnel-manager');
+      const tm = new TunnelManager(tmpDir);
+      const realTsInfo = await tm.getTailscaleInfo();
+      const realCfInfo = await tm.getCloudflareNamedInfo({});
+      assert(Object.prototype.hasOwnProperty.call(realTsInfo, 'path'), 'getTailscaleInfo must expose path');
+      assert(Object.prototype.hasOwnProperty.call(realCfInfo, 'path'), 'getCloudflareNamedInfo must expose path');
+
+      // 2. Executable path works using `path` (node.exe stands in for installed binary responding to --version)
+      const veOk = new VerificationEngine({
+        userDataPath: tmpDir,
+        configStore: cfgStore,
+        tunnelManager: {
+          getTailscaleInfo: async () => ({ installed: false, path: '' }),
+          getCloudflareNamedInfo: async () => ({ installed: true, path: process.execPath }),
+        },
+      });
+      const okRep = await veOk.runCompatibilityCheck();
+      const okCheck = okRep.checks.find((c) => c.id === 'tunnel_prereqs');
+      assert.strictEqual(okCheck.status, COMPAT_RESULT.READY, `Expected READY using path, got: ${JSON.stringify(okCheck)}`);
+      assert.strictEqual(okCheck.verificationState, VERIFICATION_STATUS.VERIFIED);
+      assert(okCheck.detail.includes('cloudflared'), 'Detail must identify verified cloudflared binary');
+
+      // 3. Installed=true with missing/invalid path must NOT report READY
+      const veBad = new VerificationEngine({
+        userDataPath: tmpDir,
+        configStore: cfgStore,
+        tunnelManager: {
+          getTailscaleInfo: async () => ({ installed: true, path: '' }),
+          getCloudflareNamedInfo: async () => ({ installed: true, path: path.join(tmpDir, 'nonexistent-cloudflared.exe') }),
+        },
+      });
+      const badRep = await veBad.runCompatibilityCheck();
+      const badCheck = badRep.checks.find((c) => c.id === 'tunnel_prereqs');
+      assert.strictEqual(badCheck.status, COMPAT_RESULT.ACTION_REQUIRED);
+      assert.strictEqual(badCheck.verificationState, VERIFICATION_STATUS.FAILED);
+      assert(/failed/i.test(badCheck.detail), 'Failure detail must explain why check failed');
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
