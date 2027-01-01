@@ -27,7 +27,7 @@ function createWindow() {
     minWidth: 1020,
     icon: path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
     minHeight: 700,
-    title: 'Super-Desktop-Remote v1.4.0',
+    title: 'Super-Desktop-Remote v1.4.1',
     backgroundColor: '#090d16',
     autoHideMenuBar: true,
     webPreferences: {
@@ -59,7 +59,7 @@ function registerIpc() {
     const cloudflare = await tunnelManager.getCloudflareInfo();
     const cloudflareNamed = await tunnelManager.getCloudflareNamedInfo(cfg.cloudflareNamed || {});
     return {
-      version: '1.4.0',
+      version: '1.4.1',
       config: cfg,
       server: mcpServer.getStatus(),
       tunnel: tunnelManager.getStatus(),
@@ -307,7 +307,7 @@ app.whenReady().then(async () => {
   const activeRunId = historyStore.startNewRun({
     clientName: 'desktop-app',
     transportProvider: configStore.get().preferredProvider || 'unconfigured',
-    summary: 'Super-Desktop-Remote v1.4.0 session',
+    summary: 'Super-Desktop-Remote v1.4.1 session',
   });
   mcpServer = new McpHttpServer(configStore, historyStore);
   tunnelManager = new TunnelManager(userDataPath);
@@ -316,7 +316,7 @@ app.whenReady().then(async () => {
   registerIpc();
   createWindow();
 
-  eventBus.log('info', 'app', `Super-Desktop-Remote v1.4.0 started (run_id: ${activeRunId}).`);
+  eventBus.log('info', 'app', `Super-Desktop-Remote v1.4.1 started (run_id: ${activeRunId}).`);
   if (recovery.interruptedCalls > 0 || recovery.interruptedRuns > 0 || recovery.unknownProcesses > 0) {
     eventBus.log(
       'warn',

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Super-Desktop-Remote v1.4.0</title>
+  <title>Super-Desktop-Remote v1.4.1</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="wizard-header">
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:40px;height:40px;border-radius:10px;flex-shrink:0;" />
         <div>
-          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.4.0</span></h2>
+          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.4.1</span></h2>
           <p id="wiz-header-sub" class="subtitle">Choose one remote tunnel mode to configure and validate your MCP endpoint.</p>
         </div>
       </div>
@@ -21,41 +21,41 @@
       <!-- SCREEN 1: MANDATORY THREE-MODE SELECTION (EXACTLY 3 OPTIONS, NONE PRESELECTED, NO SKIP) -->
       <div id="wiz-screen-select" class="wizard-body">
         <h4>Select Your Remote HTTPS Tunnel Mode</h4>
-        <p class="subtitle" style="margin-top:4px;">Select one option below to enable <b>Continue</b>. You can independently manage or switch between all three modes later in the Dashboard.</p>
+        <p class="subtitle" style="margin-top:4px;">Select a tunnel mode below to enable <b>Continue</b>. You can independently manage or switch between all three modes later in the Dashboard.</p>
 
         <div class="mode-select-grid" role="radiogroup" aria-label="Remote Tunnel Mode">
           <button type="button" id="wiz-opt-tailscale" class="provider-card" data-wiz-mode="tailscale" aria-checked="false">
             <div class="provider-top">
-              <span class="provider-title">Option A — Tailscale Funnel</span>
+              <span class="provider-title">Tailscale Funnel</span>
               <span class="pill online">Permanent HTTPS</span>
             </div>
             <p class="provider-desc">Permanent <code>https://&lt;pc&gt;.&lt;tailnet&gt;.ts.net/mcp</code> endpoint. Detects/installs Tailscale, signs in, verifies Tailnet connection, activates Funnel, and validates MCP.</p>
             <div class="provider-meta">
-              <span>Account: <b>Free Tailscale</b></span>
+              <span>Requirements: <b>Free Tailscale account</b></span>
               <span>URL: <b>Permanent</b></span>
             </div>
           </button>
 
           <button type="button" id="wiz-opt-cloudflare_named" class="provider-card" data-wiz-mode="cloudflare_named" aria-checked="false">
             <div class="provider-top">
-              <span class="provider-title">Option B — Cloudflare Named Tunnel</span>
+              <span class="provider-title">Cloudflare Named Tunnel</span>
               <span class="pill online">Permanent HTTPS</span>
             </div>
             <p class="provider-desc">Permanent <code>https://&lt;your-host&gt;/mcp</code> endpoint on your own Cloudflare domain. Installs <code>cloudflared</code>, authenticates Cloudflare, routes DNS, activates, and validates MCP.</p>
             <div class="provider-meta">
-              <span>Account: <b>Cloudflare + Domain</b></span>
+              <span>Requirements: <b>Cloudflare account + domain</b></span>
               <span>URL: <b>Permanent</b></span>
             </div>
           </button>
 
           <button type="button" id="wiz-opt-cloudflare_quick" class="provider-card" data-wiz-mode="cloudflare_quick" aria-checked="false">
             <div class="provider-top">
-              <span class="provider-title">Option C — Cloudflare Quick Tunnel</span>
+              <span class="provider-title">Cloudflare Quick Tunnel</span>
               <span class="pill missing">Temporary HTTPS</span>
             </div>
             <p class="provider-desc">Temporary <code>*.trycloudflare.com/mcp</code> URL with <b>no account login required</b>. Downloads <code>cloudflared</code>, starts Quick Tunnel, captures URL, and validates MCP (JSON-only).</p>
             <div class="provider-meta">
-              <span>Account: <b>None Required</b></span>
+              <span>Requirements: <b>No account required</b></span>
               <span>URL: <b>Temporary</b></span>
             </div>
           </button>
@@ -229,7 +229,7 @@
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:38px;height:38px;border-radius:10px;flex-shrink:0;" />
         <div>
           <div class="brand-title">Super-Desktop-Remote</div>
-          <div class="brand-sub">Persistent MCP · v1.4.0</div>
+          <div class="brand-sub">Persistent MCP · v1.4.1</div>
         </div>
       </div>
 
@@ -314,45 +314,45 @@
           <div class="provider-grid">
             <button type="button" id="card-provider-tailscale" class="provider-card active" data-provider="tailscale">
               <div class="provider-top">
-                <span class="provider-title">Option A — Tailscale Funnel</span>
+                <span class="provider-title">Tailscale Funnel</span>
                 <span id="card-pill-tailscale" class="pill offline">STOPPED</span>
               </div>
               <p class="provider-desc">Permanent HTTPS URL across restarts via your free Tailnet account.</p>
               <div class="provider-meta">
                 <span>Type: <b>Permanent</b></span>
-                <span>Login: <b>Tailscale</b></span>
+                <span>Requirements: <b>Free Tailscale</b></span>
               </div>
             </button>
 
             <button type="button" id="card-provider-cloudflare_named" class="provider-card" data-provider="cloudflare_named">
               <div class="provider-top">
-                <span class="provider-title">Option B — Cloudflare Named</span>
+                <span class="provider-title">Cloudflare Named Tunnel</span>
                 <span id="card-pill-cloudflare_named" class="pill offline">STOPPED</span>
               </div>
               <p class="provider-desc">Permanent HTTPS on your own Cloudflare domain via <code>cloudflared</code>.</p>
               <div class="provider-meta">
                 <span>Type: <b>Permanent</b></span>
-                <span>Login: <b>Cloudflare</b></span>
+                <span>Requirements: <b>Cloudflare + Domain</b></span>
               </div>
             </button>
 
             <button type="button" id="card-provider-cloudflare_quick" class="provider-card" data-provider="cloudflare_quick">
               <div class="provider-top">
-                <span class="provider-title">Option C — Cloudflare Quick</span>
+                <span class="provider-title">Cloudflare Quick Tunnel</span>
                 <span id="card-pill-cloudflare_quick" class="pill offline">STOPPED</span>
               </div>
               <p class="provider-desc">Temporary <code>*.trycloudflare.com</code> URL with no account required (JSON-only).</p>
               <div class="provider-meta">
                 <span>Type: <b>Temporary</b></span>
-                <span>Login: <b>None</b></span>
+                <span>Requirements: <b>No Account</b></span>
               </div>
             </button>
           </div>
 
-          <!-- OPTION A PANEL: TAILSCALE FUNNEL -->
+          <!-- TAILSCALE FUNNEL PANEL -->
           <div id="panel-tailscale" class="provider-panel">
             <div class="card-head" style="margin-top:14px;">
-              <h4>Option A — Tailscale Funnel (Permanent HTTPS)</h4>
+              <h4>Tailscale Funnel (Permanent HTTPS)</h4>
               <div class="row-gap">
                 <span id="tunnel-pill" class="pill offline">NOT INSTALLED</span>
                 <button id="btn-test-ts" class="btn secondary sm">Test MCP Connection</button>

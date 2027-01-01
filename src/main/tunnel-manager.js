@@ -495,7 +495,7 @@ class TunnelManager {
       apiUrl,
       'GET',
       null,
-      { 'User-Agent': 'Super-Desktop-Remote/1.4.0', Accept: 'application/vnd.github+json' },
+      { 'User-Agent': 'Super-Desktop-Remote/1.4.1', Accept: 'application/vnd.github+json' },
       12000
     );
     if (res.status !== 200 || !Array.isArray(res.json?.assets)) {
@@ -564,7 +564,7 @@ class TunnelManager {
 
         const req = https.get(
           targetUrl,
-          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.4.0' }, timeout: 30000 },
+          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.4.1' }, timeout: 30000 },
           (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
               res.resume();
@@ -1236,7 +1236,7 @@ class TunnelManager {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
-          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.4.0' } },
+          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.4.1' } },
         },
         authHeaders,
         10000
@@ -1332,21 +1332,21 @@ class TunnelManager {
       },
       {
         id: 'tailscale',
-        name: 'Option A — Tailscale Funnel (Permanent HTTPS)',
+        name: 'Tailscale Funnel (Permanent HTTPS)',
         status: ts.state === TUNNEL_STATES.READY ? 'ready' : ts.installed ? 'signin' : 'missing',
         version: `${ts.state}${ts.dnsName ? ` (${ts.dnsName})` : ''}`,
         note: 'Independent permanent HTTPS tunnel via Tailnet.',
       },
       {
         id: 'cloudflare_named',
-        name: 'Option B — Cloudflare Named Tunnel (Permanent HTTPS)',
+        name: 'Cloudflare Named Tunnel (Permanent HTTPS)',
         status: named.state === TUNNEL_STATES.READY ? 'ready' : named.installed ? 'signin' : 'missing',
         version: `${named.state}${named.hostname ? ` (${named.hostname})` : ''}`,
         note: 'Independent permanent HTTPS tunnel using your Cloudflare domain.',
       },
       {
         id: 'cloudflare_quick',
-        name: 'Option C — Cloudflare Quick Tunnel (Temporary HTTPS)',
+        name: 'Cloudflare Quick Tunnel (Temporary HTTPS)',
         status: cf.quickState === TUNNEL_STATES.READY ? 'ready' : cf.installed ? 'signin' : 'missing',
         version: `${cf.quickState} (${cf.version})`,
         note: 'Account-less temporary HTTPS URL per session (JSON-only).',

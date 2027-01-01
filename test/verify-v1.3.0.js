@@ -232,7 +232,7 @@ function httpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body =
     });
 
     // 5. MCP HTTP Server tests (/health minimal, Bearer fail-closed, CORS, protocol negotiation, session 404)
-    configStore.update({ port: 0, requireAuth: true, authToken: 'sdr_test_token_1234567890' });
+    configStore.update({ port: 18791, requireAuth: true, authToken: 'sdr_test_token_1234567890' });
     const mcp = new McpHttpServer(configStore, hs);
     await mcp.start();
     const port = mcp.port;

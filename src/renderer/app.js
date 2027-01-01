@@ -1,5 +1,5 @@
 const state = {
-  version: '1.4.0',
+  version: '1.4.1',
   config: null,
   server: null,
   tunnel: null,
@@ -481,9 +481,9 @@ function showWizardScreen(screen) {
       if (el) el.classList.toggle('hidden', state.wizardSelectedMode !== m);
     });
     const labels = {
-      tailscale: 'Option A — Tailscale Funnel (Permanent HTTPS)',
-      cloudflare_named: 'Option B — Cloudflare Named Tunnel (Permanent HTTPS)',
-      cloudflare_quick: 'Option C — Cloudflare Quick Tunnel (Temporary HTTPS · No Account)',
+      tailscale: 'Tailscale Funnel (Permanent HTTPS)',
+      cloudflare_named: 'Cloudflare Named Tunnel (Permanent HTTPS)',
+      cloudflare_quick: 'Cloudflare Quick Tunnel (Temporary HTTPS · No Account)',
     };
     $('wiz-header-sub').textContent = labels[state.wizardSelectedMode] || '';
     $('wiz-flow-error').textContent = '';

@@ -151,6 +151,10 @@ async function main() {
       assert(!/Skip for now/i.test(indexHtml), '"Skip for now" must be removed from index.html');
       assert(!/wiz-btn-skip/i.test(appJs), 'wiz-btn-skip must be removed from app.js');
       assert(/wizardSelectedMode\s*:\s*null/.test(appJs), 'wizardSelectedMode must initialize to null');
+      // BUG-UI-001 regression: no internal "Option A/B/C" labels exposed in production UI
+      assert(!/Option [ABC]\s*[—-]/i.test(indexHtml), 'Internal Option A/B/C labels must not appear in index.html');
+      assert(!/Option [ABC]\s*[—-]/i.test(appJs), 'Internal Option A/B/C labels must not appear in app.js');
+      assert(!/name:\s*'Option [ABC]/i.test(tunnelMgrJs), 'Internal Option A/B/C labels must not appear in tunnel-manager.js prereqs');
     });
 
     await test('Test A2: ConfigStore defaults have no Tailscale-first preference & setup:complete enforces READY', () => {
@@ -165,9 +169,9 @@ async function main() {
       );
     });
 
-    // Start real local MCP server for Tests B, C, D, E
+    // Start real local MCP server for Tests B, C, D, E (use non-8787 port so tests run even while live app is open)
     const testToken = 'sdr_v140_test_token_abcdef123456';
-    configStore.update({ port: 0, requireAuth: true, authToken: testToken });
+    configStore.update({ port: 18789, requireAuth: true, authToken: testToken });
     mcpServer = new McpHttpServer(configStore, historyStore);
     await mcpServer.start();
     const mcpPort = mcpServer.port;
@@ -386,8 +390,8 @@ async function main() {
     // -----------------------------------------------------------------------
     // Test G — Existing Features, 3-Mode Dashboard & Packaging Regression
     // -----------------------------------------------------------------------
-    await test('Test G: Dashboard supports all 3 modes, 20 permissions, 25 tools, v1.4.0 metadata & custom icons', () => {
-      assert.strictEqual(pkg.version, '1.4.0');
+    await test('Test G: Dashboard supports all 3 modes, 20 permissions, 25 tools, v1.4.1 metadata & custom icons', () => {
+      assert.strictEqual(pkg.version, '1.4.1');
       assert.strictEqual(Object.keys(DEFAULT_PERMISSIONS).length, 20);
       assert.strictEqual(TOOL_DEFS.length, 25);
       assert(/id="card-provider-tailscale"/.test(indexHtml));
