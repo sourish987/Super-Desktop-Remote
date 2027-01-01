@@ -711,79 +711,169 @@ app.whenReady().then(async () => {
   }
 });
 
-const SHUTDOWN_STEP_TIMEOUT_MS = 5000;
+// Bounded total shutdown budget across all stages (reserving HISTORY_RESERVE_MS for HistoryStore)
+const TOTAL_SHUTDOWN_BUDGET_MS = 10000;
+const HISTORY_RESERVE_MS = 2000;
+const LIFECYCLE_BUDGET_MS = 500;
+const TUNNEL_BUDGET_MS = 4500;
+const MCP_BUDGET_MS = 3000;
 
-function runWithTimeout(fn, timeoutMs, label) {
-  let timer = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+/**
+ * Runs a single shutdown stage with an explicit timeout observation guard.
+ * NOTE: A JS timer does NOT cancel an underlying OS syscall; actual cancellation
+ * happens only via `onTimeout` (e.g. aborting an AbortController / terminating tracked child processes).
+ * Once expired, `guard.expired = true` guarantees any late promise settlement CANNOT mutate shutdown state.
+ */
+function runBoundedStage(label, fn, timeoutMs, { onTimeout = null, onLateSettle = null } = {}) {
+  const startedAt = Date.now();
+  const guard = { expired: false };
+  const budget = Math.max(25, Number(timeoutMs) || 25);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve({ step: label, durationMs: Date.now() - startedAt, ...outcome });
+    };
+
+    let timer = setTimeout(() => {
+      guard.expired = true;
+      if (typeof onTimeout === 'function') {
+        try { onTimeout(); } catch {}
+      }
+      finish({ status: 'timed_out', error: `${label} timed out after ${budget}ms` });
+    }, budget);
     if (timer && typeof timer.unref === 'function') timer.unref();
-  });
-  return Promise.race([
-    Promise.resolve().then(fn),
-    timeoutPromise,
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
+
+    let p;
+    try {
+      p = Promise.resolve(fn(guard));
+    } catch (err) {
+      return finish({ status: 'failed', error: err?.message || String(err) });
+    }
+
+    p.then(
+      (result) => {
+        if (guard.expired) {
+          if (typeof onLateSettle === 'function') {
+            try { onLateSettle(null, result); } catch {}
+          }
+          return;
+        }
+        if (result && result.stopOk === false) {
+          return finish({ status: 'failed', error: result.stopError || `${label} reported stopOk=false` });
+        }
+        finish({ status: 'succeeded', error: null, result });
+      },
+      (err) => {
+        const msg = err?.message || String(err);
+        if (guard.expired) {
+          if (typeof onLateSettle === 'function') {
+            try { onLateSettle(err, null); } catch {}
+          }
+          return;
+        }
+        finish({ status: 'failed', error: msg });
+      }
+    );
   });
 }
 
 let isQuitting = false;
 let shutdownCompleted = false;
+let lastShutdownReport = null;
 app.on('before-quit', (event) => {
   if (shutdownCompleted) return;
   event.preventDefault();
   if (isQuitting) return;
   isQuitting = true;
   (async () => {
-    const errors = [];
-    const recordErr = (step, err) => {
-      const raw = err?.message || String(err);
-      const safeMsg = typeof eventBus.redact === 'function' ? eventBus.redact(raw) : raw;
-      errors.push({ step, error: safeMsg });
-      try { eventBus.log('error', 'shutdown', `${step} failed: ${safeMsg}`); } catch {}
-      console.error(`Shutdown cleanup error [${step}]: ${safeMsg}`);
+    const deadline = Date.now() + TOTAL_SHUTDOWN_BUDGET_MS;
+    const stages = [];
+    const safeRedact = (raw) => (typeof eventBus.redact === 'function' ? eventBus.redact(String(raw || '')) : String(raw || ''));
+    const recordStage = (stage) => {
+      if (stage.error) stage.error = safeRedact(stage.error);
+      stages.push(stage);
+      if (stage.status === 'failed' || stage.status === 'timed_out') {
+        try { eventBus.log('error', 'shutdown', `${stage.step} ${stage.status}: ${stage.error}`); } catch {}
+        console.error(`Shutdown cleanup error [${stage.step}]: ${stage.error}`);
+      }
     };
+    const onLate = (step) => (err) => {
+      const detail = err ? safeRedact(err.message || String(err)) : 'resolved after timeout (state mutation ignored)';
+      try { eventBus.log('warn', 'shutdown', `Late settlement ignored for timed-out stage ${step}: ${detail}`); } catch {}
+    };
+    const remainingFor = (capMs, reserveMs = 0) => Math.max(25, Math.min(capMs, deadline - Date.now() - reserveMs));
+
     try {
       if (lifecycleManager) {
-        try {
-          await runWithTimeout(() => lifecycleManager.stop(), SHUTDOWN_STEP_TIMEOUT_MS, 'lifecycleManager.stop');
-        } catch (err) {
-          recordErr('lifecycleManager.stop', err);
-        }
+        recordStage(await runBoundedStage(
+          'lifecycleManager.stop',
+          () => lifecycleManager.stop(),
+          remainingFor(LIFECYCLE_BUDGET_MS, HISTORY_RESERVE_MS),
+          { onLateSettle: onLate('lifecycleManager.stop') }
+        ));
       }
       if (tunnelManager) {
-        try {
-          await runWithTimeout(async () => { await tunnelManager.stop(); }, SHUTDOWN_STEP_TIMEOUT_MS, 'tunnelManager.stop');
-        } catch (err) {
-          recordErr('tunnelManager.stop', err);
-        }
+        const tunnelAbort = new AbortController();
+        const tunnelBudget = remainingFor(TUNNEL_BUDGET_MS, HISTORY_RESERVE_MS);
+        recordStage(await runBoundedStage(
+          'tunnelManager.stop',
+          () => tunnelManager.stop(null, { signal: tunnelAbort.signal, timeoutMs: tunnelBudget }),
+          tunnelBudget,
+          {
+            onTimeout: () => {
+              tunnelAbort.abort();
+              if (typeof tunnelManager.abortActiveCliProcesses === 'function') {
+                tunnelManager.abortActiveCliProcesses();
+              }
+            },
+            onLateSettle: onLate('tunnelManager.stop'),
+          }
+        ));
       }
       if (mcpServer) {
-        try {
-          await runWithTimeout(async () => { await mcpServer.stop(); }, SHUTDOWN_STEP_TIMEOUT_MS, 'mcpServer.stop');
-        } catch (err) {
-          recordErr('mcpServer.stop', err);
-        }
+        const mcpBudget = remainingFor(MCP_BUDGET_MS, HISTORY_RESERVE_MS);
+        recordStage(await runBoundedStage(
+          'mcpServer.stop',
+          () => mcpServer.stop({ timeoutMs: Math.max(100, mcpBudget - 300) }),
+          mcpBudget,
+          { onLateSettle: onLate('mcpServer.stop') }
+        ));
       }
       if (historyStore) {
-        try {
-          await runWithTimeout(() => {
+        const badCount = stages.filter((s) => s.status === 'failed' || s.status === 'timed_out').length;
+        const timedOutCount = stages.filter((s) => s.status === 'timed_out').length;
+        const historyBudget = Math.max(500, deadline - Date.now());
+        recordStage(await runBoundedStage(
+          'historyStore.close',
+          () => {
             try {
               historyStore.finishCurrentRun(
-                errors.length === 0 ? 'COMPLETED' : 'INTERRUPTED',
-                errors.length === 0 ? 'Closed cleanly' : `Closed with ${errors.length} shutdown error(s)`
+                badCount === 0 ? 'COMPLETED' : 'INTERRUPTED',
+                badCount === 0
+                  ? 'Closed cleanly'
+                  : `Closed with ${badCount} shutdown issue(s) (${timedOutCount} timed out)`
               );
             } finally {
               historyStore.close();
             }
-          }, SHUTDOWN_STEP_TIMEOUT_MS, 'historyStore.close');
-        } catch (err) {
-          recordErr('historyStore.close', err);
-        }
+          },
+          historyBudget,
+          { onLateSettle: onLate('historyStore.close') }
+        ));
       }
     } finally {
+      const failedStages = stages.filter((s) => s.status === 'failed').map((s) => s.step);
+      const timedOutStages = stages.filter((s) => s.status === 'timed_out').map((s) => s.step);
+      lastShutdownReport = {
+        ok: failedStages.length === 0 && timedOutStages.length === 0,
+        stages,
+        failedStages,
+        timedOutStages,
+      };
       shutdownCompleted = true;
       app.exit(0);
     }
