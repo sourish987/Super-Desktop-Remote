@@ -12,11 +12,13 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in **Super-Desktop-Remote**, **do not open a public issue**. Report it privately via **GitHub Security Advisories** (`https://github.com/sourish987/Super-Desktop-Remote/security/advisories/new`) or contact the repository maintainer directly.
+If you discover a security vulnerability in **Super-Desktop-Remote**, **do not open a public issue** and do not post proof-of-concept details, tokens, or reproduction payloads in public threads.
 
-Please include:
+> **Status Notice (D4 — Unresolved):** As of `2027-01-01`, GitHub **Private Vulnerability Reporting** is **disabled** (`enabled: false`) on `sourish987/Super-Desktop-Remote`, and no verified private security contact email has been published for this repository yet. A private submission channel is not currently active until the repository maintainer enables Private Vulnerability Reporting in GitHub repository settings or publishes a verified private contact address.
+
+Once a private channel is enabled, please include:
 - Affected version and Windows build.
-- Steps to reproduce or proof-of-concept request/config.
+- Steps to reproduce or minimal proof-of-concept request/config.
 - Expected vs. actual security boundary behavior.
 
 ---
@@ -83,7 +85,7 @@ Super-Desktop-Remote enforces authentication on `/mcp` with three modes:
 
 - **In-App Updates (`src/main/update-manager.js`):** Queries GitHub Releases strictly over HTTPS, compares SemVer, downloads only from allowlisted GitHub HTTPS hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, max 4 redirects), and **fails closed** unless a valid 64-hex SHA-256 checksum is published (prefers GitHub asset `digest`, falls back to release-notes SHA-256). Partial `.part` files are deleted on error/mismatch. `update:launchInstaller` verifies `expectedSha256 === verifiedSha256` and path containment inside `<userData>/updates/`.
 - **Executable Signing Limitation:** NSIS installers currently build with `signExecutable: false` (unsigned binary). SHA-256 verifies integrity against the published release, not third-party code-signing reputation or independent audit.
-- **Dependency Policy:** Zero runtime npm dependencies are shipped in `package.json`. Existing `devDependencies` (`electron@35.7.5`, `electron-builder@26.18.0`) carry upstream advisories logged in [SDR_v1.5.0_Layer1_Remediation_Report.md](SDR_v1.5.0_Layer1_Remediation_Report.md); major Electron upgrades require dedicated compatibility testing. New dependencies require explicit FOSS, license, maintenance, Windows, and advisory review.
+- **Dependency Policy:** Zero runtime npm dependencies are shipped in `package.json`. `electron` was upgraded to `45.8.3` (resolving prior Electron and `extract-zip` runtime advisories). Remaining build-time advisories sit inside `devDependencies` (`electron-builder@26.18.0`, e.g., `tar` under `app-builder-lib`/`node-gyp`) and are not shipped inside `app.asar`. New dependencies require explicit FOSS, license, maintenance, Windows, and advisory review.
 
 ---
 
