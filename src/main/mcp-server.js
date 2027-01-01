@@ -608,18 +608,73 @@ class McpHttpServer {
     });
   }
 
-  stop() {
-    if (!this.server || !this.running) return Promise.resolve(this.getStatus());
-    return new Promise((resolve) => {
-      this.server.close(() => {
+  stop({ timeoutMs = 3000 } = {}) {
+    if (this._stopPromise) return this._stopPromise;
+    if (!this.server || !this.running) {
+      this.running = false;
+      this.server = null;
+      this.sessions.clear();
+      return Promise.resolve(this.getStatus());
+    }
+
+    const server = this.server;
+    const drainTimeoutMs = Math.max(0, Number(timeoutMs) || 0);
+    let settled = false;
+    let forceTimer = null;
+    let hardTimer = null;
+    let forcedClose = false;
+
+    this._stopPromise = new Promise((resolve) => {
+      const finalize = () => {
+        if (settled) return;
+        settled = true;
+        if (forceTimer) {
+          clearTimeout(forceTimer);
+          forceTimer = null;
+        }
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
         this.running = false;
         this.server = null;
         this.sessions.clear();
-        eventBus.log('info', 'server', 'MCP server stopped');
-        eventBus.emit('server_status', this.getStatus());
-        resolve(this.getStatus());
-      });
+        this._stopPromise = null;
+        if (forcedClose) {
+          eventBus.log('warn', 'server', `MCP server stopped (forced close after ${drainTimeoutMs}ms drain timeout)`);
+        } else {
+          eventBus.log('info', 'server', 'MCP server stopped');
+        }
+        const status = this.getStatus();
+        eventBus.emit('server_status', status);
+        resolve(status);
+      };
+
+      // Close idle keep-alive sockets immediately without dropping active in-flight requests
+      if (typeof server.closeIdleConnections === 'function') {
+        try { server.closeIdleConnections(); } catch {}
+      }
+
+      forceTimer = setTimeout(() => {
+        forcedClose = true;
+        if (typeof server.closeAllConnections === 'function') {
+          try { server.closeAllConnections(); } catch {}
+        }
+        // Fallback safety so shutdown Promise always settles deterministically
+        hardTimer = setTimeout(finalize, 250);
+        if (hardTimer && typeof hardTimer.unref === 'function') hardTimer.unref();
+      }, drainTimeoutMs);
+      if (forceTimer && typeof forceTimer.unref === 'function') forceTimer.unref();
+
+      try {
+        server.close(() => finalize());
+      } catch (err) {
+        eventBus.log('error', 'server', `MCP server close error: ${err.message}`);
+        finalize();
+      }
     });
+
+    return this._stopPromise;
   }
 }
 

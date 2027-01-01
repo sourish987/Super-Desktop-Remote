@@ -711,23 +711,80 @@ app.whenReady().then(async () => {
   }
 });
 
+const SHUTDOWN_STEP_TIMEOUT_MS = 5000;
+
+function runWithTimeout(fn, timeoutMs, label) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([
+    Promise.resolve().then(fn),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 let isQuitting = false;
+let shutdownCompleted = false;
 app.on('before-quit', (event) => {
-  if (isQuitting) return;
+  if (shutdownCompleted) return;
   event.preventDefault();
+  if (isQuitting) return;
   isQuitting = true;
   (async () => {
+    const errors = [];
+    const recordErr = (step, err) => {
+      const raw = err?.message || String(err);
+      const safeMsg = typeof eventBus.redact === 'function' ? eventBus.redact(raw) : raw;
+      errors.push({ step, error: safeMsg });
+      try { eventBus.log('error', 'shutdown', `${step} failed: ${safeMsg}`); } catch {}
+      console.error(`Shutdown cleanup error [${step}]: ${safeMsg}`);
+    };
     try {
-      if (lifecycleManager) lifecycleManager.stop();
-      if (tunnelManager) await tunnelManager.stop();
-      if (mcpServer) await mcpServer.stop();
-      if (historyStore) {
-        historyStore.finishCurrentRun('COMPLETED', 'Closed cleanly');
-        historyStore.close();
+      if (lifecycleManager) {
+        try {
+          await runWithTimeout(() => lifecycleManager.stop(), SHUTDOWN_STEP_TIMEOUT_MS, 'lifecycleManager.stop');
+        } catch (err) {
+          recordErr('lifecycleManager.stop', err);
+        }
       }
-    } catch (err) {
-      console.error('Shutdown cleanup error:', err);
+      if (tunnelManager) {
+        try {
+          await runWithTimeout(async () => { await tunnelManager.stop(); }, SHUTDOWN_STEP_TIMEOUT_MS, 'tunnelManager.stop');
+        } catch (err) {
+          recordErr('tunnelManager.stop', err);
+        }
+      }
+      if (mcpServer) {
+        try {
+          await runWithTimeout(async () => { await mcpServer.stop(); }, SHUTDOWN_STEP_TIMEOUT_MS, 'mcpServer.stop');
+        } catch (err) {
+          recordErr('mcpServer.stop', err);
+        }
+      }
+      if (historyStore) {
+        try {
+          await runWithTimeout(() => {
+            try {
+              historyStore.finishCurrentRun(
+                errors.length === 0 ? 'COMPLETED' : 'INTERRUPTED',
+                errors.length === 0 ? 'Closed cleanly' : `Closed with ${errors.length} shutdown error(s)`
+              );
+            } finally {
+              historyStore.close();
+            }
+          }, SHUTDOWN_STEP_TIMEOUT_MS, 'historyStore.close');
+        } catch (err) {
+          recordErr('historyStore.close', err);
+        }
+      }
     } finally {
+      shutdownCompleted = true;
       app.exit(0);
     }
   })();

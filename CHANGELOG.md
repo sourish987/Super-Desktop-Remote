@@ -46,6 +46,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **P1-02 — Lifecycle Exponential Backoff (`src/main/lifecycle-manager.js`):** Wired `baseBackoffMs` into bounded exponential retry delays with reset on recovery and timer cancellation on `stop()` (`V16-17`).
 - **P1-03 — Fail-Closed Updater Checksum (`src/main/update-manager.js`, `src/main/main.js`):** Blocked downloads and installer launches lacking valid matching 64-hex SHA-256 verification (`V16-18`).
 - **P1-04 — OAuth Route-Specific Body Caps (`src/main/mcp-server.js`):** Enforced **16 KB** on `/oauth/authorize` and `/oauth/token` and **8 KB** on `/oauth/revoke` (`HTTP 413 payload_too_large`), keeping 64 KB on `/oauth/register` (`V16-19`).
+- **D1 — Duplicate `before-quit` Handling (`src/main/main.js`):** Called `event.preventDefault()` on every intercepted quit event until `shutdownCompleted === true`, preventing premature termination during async cleanup while exiting exactly once (`test/verify-d1-d3-shutdown.js`).
+- **D2 — Independent Shutdown Cleanup (`src/main/main.js`):** Isolated `lifecycleManager.stop()`, `tunnelManager.stop()`, `mcpServer.stop()`, `historyStore.finishCurrentRun()`, and `historyStore.close()` with bounded 5 s per-step timeouts and redacted error logging; marks run `INTERRUPTED` (never `'Closed cleanly'`) if any step fails (`test/verify-d1-d3-shutdown.js`).
+- **D3 — MCP Keep-Alive Connection Draining (`src/main/mcp-server.js`):** `stop({ timeoutMs = 3000 })` closes idle keep-alive sockets immediately (`closeIdleConnections()`), drains active requests up to `timeoutMs`, force-closes remaining sockets (`closeAllConnections()`), and guarantees single Promise settlement with a 250 ms fallback timer (`test/verify-d1-d3-shutdown.js`).
 
 ### Security
 *(Cumulative internal v1.5 Layer 1 remediation shipped inside v1.6.0-RC)*
@@ -64,6 +67,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Live Windows install/uninstall/UAC/GUI walkthrough, live Tailscale Funnel, live Cloudflare Named Tunnel, live GitHub Release update (`> 1.6.0`), and live ChatGPT/Gemini/Claude OAuth 2.1 handshakes require human verification.
 - Installer builds remain unsigned (`signExecutable: false`).
 - `config.json` stores `authToken` and `oauthOwnerCode` in plaintext (atomic writes protect integrity, not encryption at rest).
+- **D4 (Unresolved):** GitHub Private Vulnerability Reporting is currently disabled on the repository (`enabled: false`); awaiting maintainer action before public release.
+- **D5 (DEFERRED TO v1.7.0):** Unified `Connect Account` tunnel onboarding UX and automatic browser callback/return (current v1.6.0-RC uses separate Tailscale 3-step and Cloudflare 4-step flows with `powershell.exe -NoExit` CLI auth).
+- **D6 (DEFERRED TO v1.7.0):** Per-platform OAuth handshake attribution (`aiClientHandshake` currently checks `activeAccessTokens > 0`).
 
 ---
 

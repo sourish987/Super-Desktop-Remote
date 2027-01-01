@@ -28,6 +28,10 @@
 - [x] **P1-03:** `UpdateManager` enforces fail-closed SHA-256 verification (GitHub asset `digest` → release notes → block download if absent) and `update:launchInstaller` checks `expectedSha256 === verifiedSha256`.
 - [x] **P1-04:** Route-specific OAuth POST body caps enforced (`/oauth/register` 64 KB, `/oauth/authorize` 16 KB, `/oauth/token` 16 KB, `/oauth/revoke` 8 KB).
 - [x] App version centralized from `package.json` (`APP_VERSION`) across `main.js`, `mcp-server.js`, `tunnel-manager.js`, and `update-manager.js`; stale `1.5.0` client/UA identifiers removed.
+- [x] **D1–D3 (Local, uncommitted):** Duplicate `before-quit` calls `event.preventDefault()`, per-step isolated cleanup with 5 s timeout & redacted errors (`INTERRUPTED` on failure), and bounded MCP keep-alive drain (`closeIdleConnections` + `closeAllConnections` timeout) verified by `test/verify-d1-d3-shutdown.js` (10/10).
+- [ ] **D4 (Unresolved):** GitHub Private Vulnerability Reporting is disabled (`enabled: false`); awaiting maintainer action.
+- [ ] **D5 (DEFERRED TO v1.7.0):** Unified `Connect Account` tunnel UX & automatic browser callback.
+- [ ] **D6 (DEFERRED TO v1.7.0):** Per-platform OAuth handshake attribution.
 
 ## 3. Automated Verification & Packaging
 - [x] `node --check` passes for 19/19 JS files under `src/` and `test/`.
