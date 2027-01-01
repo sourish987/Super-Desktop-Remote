@@ -1,5 +1,7 @@
 # Super-Desktop-Remote v1.6.0 — Implementation Report
 
+> **Historical Baseline Note (Reconciled on `release/v1.6.0`):** This report records the initial `2b48e39` implementation on `feat/v1.6.0-consumer`. Later stabilization fixes, version centralization, and release-candidate documentation updates are documented in [SDR_v1.6.0_Stabilization_Report.md](SDR_v1.6.0_Stabilization_Report.md) and [CHANGELOG.md](CHANGELOG.md).
+
 **Repository:** `D:\Projects\Super-Desktop-Remote` (`sourish987/Super-Desktop-Remote`)
 **Branch:** `feat/v1.6.0-consumer` (branched from `main` @ `9574b66d42894d37bf62caa5cd5d9488d39d9c6c`; `main` untouched)
 **Target Version:** `1.6.0`

@@ -1,5 +1,7 @@
 # Super-Desktop-Remote v1.6.0 — Test & Verification Report
 
+> **Superseded Historical Snapshot:** This report reflects the pre-stabilization `2b48e39` baseline (where legacy `v1.5`/`v1.4` had 2 expected failures each and the pre-stabilization installer was `95,128,277` bytes). For the latest reconciled results (`68/68` passing, `0` failed, `0` skipped, and stabilized NSIS build `95,130,215` bytes), see [SDR_v1.6.0_Stabilization_Test_Report.md](SDR_v1.6.0_Stabilization_Test_Report.md).
+
 **Repository:** `D:\Projects\Super-Desktop-Remote`
 **Branch:** `feat/v1.6.0-consumer`
 **Date:** `2027-01-01`

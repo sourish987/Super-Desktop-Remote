@@ -2,66 +2,83 @@
 
 All notable changes to **Super-Desktop-Remote** are documented in this file.
 
-## [1.6.0] - 2027-01-01
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Historical Versioning Note:** `v1.4.1` is the latest **published** GitHub Release. Internal `v1.5.0` security remediation was not published as a separate public release and ships cumulatively inside the `v1.6.0` release candidate below.
+
+## [Unreleased] — v1.6.0 Release Candidate
+
+*Target branch: `release/v1.6.0` (not yet merged to `main`, tagged, or publicly released).*
 
 ### Added
 - **Four-Stage Consumer Onboarding (`Install → Connect → Verify → Ready`):**
-  - Stage 1 Welcome (`Get Started`, ~7–8 minute expectation), Stage 2 System Compatibility Check (live Windows 10/11 x64, runtime, writable storage, DNS/network, credentials, and binary usability checks with `Ready` / `Action required` / `Not supported`), Stage 3 Two-Option Persistent Tunnel Selection, and Stage 4 Guided Setup & Live Verification.
+  - Stage 1 Welcome (`Get Started`, ~7–8 minute setup expectation), Stage 2 System Compatibility Check (live Windows 10/11 x64, runtime, writable storage, DNS, credentials, and binary usability probes yielding `Ready` / `Action required` / `Not supported`, with Windows UAC notice), Stage 3 Two-Option Persistent Tunnel Selection (no preselection), and Stage 4 Guided Setup & Live Verification.
 - **Intelligent Verification Engine (`src/main/verification-engine.js`):**
-  - Separates Prerequisites, Local MCP Server, Persistent Tunnel, OAuth 2.1 Security, and AI Client Handshake across explicit states (`Not started`, `In progress`, `Verified`, `Failed`, `Requires user action`, `Not supported`, `Verification unavailable`). Never claims `Connected & Authenticated` without a verified handshake.
-- **9-Section Consumer Desktop UI:**
+  - Separates Prerequisites, Local MCP Server, Persistent Tunnel, OAuth 2.1 Security, and AI Client Handshake across explicit verification states (`Not started`, `In progress`, `Verified`, `Failed`, `Requires user action`, `Not supported`, `Verification unavailable`).
+- **9-Section Consumer Desktop UI & Learning Center:**
   - Reorganized navigation into Dashboard, Setup / Onboarding, Connections, Tunnel Management, MCP Server, Activity / Tool History, Learning Center, Settings, and About / Updates.
-  - Added built-in **Learning Center** separating Super-Desktop-Remote steps from third-party AI provider settings.
 - **Background Lifecycle & Bounded Auto-Reconnect (`src/main/lifecycle-manager.js`):**
-  - Added single-instance lock (`app.requestSingleInstanceLock()`), bounded tunnel health watchdog (`maxRetries: 3`, zero infinite silent loops), visible recovery status, and graceful shutdown.
+  - Single-instance lock (`app.requestSingleInstanceLock()`), bounded exponential backoff (`baseBackoffMs` → `maxBackoffMs`, `maxRetries: 3`), visible recovery status (`nextRetryAt`, `lastBackoffMs`, `exhausted`), and cancellable graceful shutdown.
 - **In-App GitHub Releases Update Manager (`src/main/update-manager.js`):**
-  - Checks `sourish987/Super-Desktop-Remote` releases over HTTPS, compares SemVer, downloads installers from allowlisted GitHub hosts with real byte progress, verifies SHA-256 when published, cleans up partial downloads on interruption, and preserves existing config/credentials.
-- **v1.6.0 Automated Test Suite (`test/verify-v1.6.0.js`):** Verifies 4-stage onboarding, complete Quick Tunnel removal, safe config migration, compatibility & readiness engine, bounded lifecycle retries, updater SemVer/host safety, and secret isolation.
+  - Checks `sourish987/Super-Desktop-Remote` releases over HTTPS, compares SemVer, downloads from allowlisted GitHub HTTPS hosts with live progress, enforces **fail-closed SHA-256 verification** (asset `digest` preferred, release-notes fallback, blocks unverified downloads), cleans up `.part` files, and preserves user config/credentials.
+- **Embedded OAuth 2.1 + PKCE (`S256`) + DCR Server (`src/main/oauth-manager.js` — cumulative internal v1.5 work):**
+  - RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration, PKCE `S256` consent flow gated by Local Owner Approval Code, RFC 8707 resource indicator binding, refresh token rotation with `familyId` reuse detection, RFC 7009 client-authenticated revocation, and auth-mode selector (`hybrid`, `oauth_only`, `static_bearer`).
+- **Cloud LLM Setup Wizards (cumulative internal v1.5 work):**
+  - Dedicated guided setup modals for **ChatGPT**, **Google Gemini** (including eligibility and Developer Mode notice), and **Claude** (OAuth 2.1 or API Key Bearer).
+- **Bounded Validation Timeout & Retry (`VALIDATION_TIMEOUT` — cumulative internal v1.5 work):**
+  - Non-destructive retry of MCP validation without reinstalling or re-authenticating the tunnel.
+- **Release Governance & Automated Test Suites:**
+  - Added `test/verify-v1.6.0.js` (`V16-01`..`V16-19`), `test/verify-layer1-security.js` (15 checks), `test/verify-v1.5.0.js` (8 checks), `npm run test:all` (68 total tests), `docs/engineering/GIT_RELEASE_POLICY.md`, `SDR_v1.6.0_Release_Checklist.md`, `SDR_v1.6.0_Stabilization_Report.md`, and `SDR_v1.6.0_Stabilization_Test_Report.md`.
 
 ### Changed
-- **Two-Option Persistent Tunnel Architecture (Complete Quick Tunnel Removal):**
-  - Removed temporary Cloudflare Quick Tunnel from onboarding, Dashboard/Tunnel Management UI, `tunnel:start`, `setup:complete`, and user-facing documentation.
-  - Supported persistent options are **Tailscale Funnel (Primary Recommended)** and **Cloudflare Named Tunnel (Fallback)**.
-  - Existing configs using `cloudflare_quick` migrate safely on startup to `null` with a visible non-destructive migration notice while preserving all credentials, permissions, and SQLite history.
+- **Two-Option Persistent Tunnel Architecture:** Exclusively supports **Tailscale Funnel (Primary Recommended)** and **Cloudflare Named Tunnel (Fallback)**. Existing `cloudflare_quick` configs migrate non-destructively to `null` with `migratedFromQuickTunnel: true` while preserving tokens, OAuth owner codes, Allowed Roots, permissions, and SQLite history.
+- **Human-Readable Tunnel States & Terminology:** Replaced raw uppercase enums and outdated `"Dual Tunnel"` headings with clean labels driven by a single authoritative snapshot.
+- **Centralized Application Version:** Loaded `APP_VERSION` directly from `package.json` across `main.js`, `mcp-server.js`, `tunnel-manager.js`, and `update-manager.js`, eliminating stale `'1.5.0'` identifiers.
+- **Compatibility Test Alignment:** Updated `test/verify-v1.5.0.js` to assert dynamic SemVer/package parity and `test/verify-v1.4.0.js` to verify Quick Tunnel absence, rejection, migration preservation, and 2-mode persistent support.
 
-## [1.5.0] - 2026-12-31
-
-### Added
-- **Embedded OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration Server (`src/main/oauth-manager.js`):**
-  - RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`)
-  - RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
-  - RFC 7591 Dynamic Client Registration (`POST /oauth/register`) with HTTPS redirect URI validation
-  - OAuth 2.1 Authorization Code + mandatory PKCE (`S256`) consent page (`GET/POST /oauth/authorize`) gated by a local Owner Approval Code
-  - Token Exchange & Refresh Token Rotation (`POST /oauth/token`) with RFC 8707 `resource` audience binding
-  - RFC 7009 Token Revocation (`POST /oauth/revoke`) and one-click token/client management in the Dashboard
-  - Authentication Mode selector (`Hybrid — OAuth 2.1 + Static Bearer`, `OAuth 2.1 Only`, `Static Bearer Only`)
-  - HTTP `401` responses now include `WWW-Authenticate: Bearer resource_metadata="..."`
-- **Cloud LLM Custom MCP Connector Setup Wizards:**
-  - Dedicated Dashboard section with three independent step-by-step setup modals for **ChatGPT**, **Google Gemini**, and **Claude**
-  - Live endpoint status, authentication compatibility indicator, one-click **Connection & Tools Discovery Test** (`platform:test`), platform-specific troubleshooting, and **Back / Close** navigation
-  - **ChatGPT Wizard:** Exact OpenAI Custom MCP navigation, OAuth 2.1 explanation (no static Bearer field in ChatGPT UI), and **ChatGPT — Setup Video** button opening `https://www.youtube.com/watch?v=3t7ezOTAfwg`
-  - **Google Gemini Wizard:** Distinguishes Gemini Apps Custom Connected Apps, Gemini Developer Mode (debugging/testing only — does not bypass geographic/account restrictions), and Gemini API; displays official eligibility notice; supports OAuth 2.1 + DCR (`*.googleusercontent.com`) and manual Client ID/Secret fallback
-  - **Claude Wizard:** Covers Pro/Max & Team/Enterprise navigation, OAuth 2.1, and API Key (`Send as: Authorization: Bearer`) with deliberate credential copy
-- **Bounded Validation Timeout & Non-Destructive Retry (`BUG-FUNC-002`):**
-  - Added `VALIDATION_TIMEOUT` tunnel state with configurable `15000ms` timeout and bounded retry (`maxRetries: 2`)
-  - **Retry Validation** reruns only MCP endpoint validation without reinstalling or re-authenticating the tunnel
-- **Automated Verification Suite (`test/verify-v1.5.0.js`):** Covers UI copy/enum audits, secret masking/rotation, OAuth 2.1 discovery + PKCE + DCR + token exchange + refresh rotation + revocation, auth mode enforcement, and bounded validation timeout/retry.
-
-### Changed
-- **Eliminated Internal Option Labels (`BUG-UI-001`):** Removed `Option A / Option B / Option C` prefixes across the Setup Wizard and Dashboard; cards display `Tailscale Funnel`, `Cloudflare Named Tunnel`, and `Cloudflare Quick Tunnel` with clear `Permanent HTTPS` / `Temporary HTTPS` badges.
-- **Human-Readable Tunnel States Everywhere (`BUG-UI-002`):** Replaced raw uppercase enum strings (`NOT_INSTALLED`, `AUTHENTICATION_REQUIRED`, `READY`, etc.) in visible UI with clean human-readable labels via a single centralized formatter.
-- **Three-Mode Tunnel Terminology (`BUG-UI-003`):** Replaced outdated `"Dual Tunnel"` UI headings with `"Tunnel Provider Status"` and `"Three-Mode Tunnel Architecture"`.
-- **Single Authoritative Tunnel State Source (`BUG-FUNC-003`):** Unified Dashboard and System & Setup status rendering on one backend snapshot (`tunnel:state-changed` / `tunnel:status`) so both views always match.
+### Fixed
+- **P0-01 — Tunnel Binary Path Contract (`src/main/verification-engine.js`):** Fixed `binaryPath` vs `path` mismatch against `TunnelManager` so installed `cloudflared`/`tailscale` binaries probe accurately and fail closed on missing/broken paths (`V16-11`).
+- **P0-02 — OAuth Client UI & Revoke Mapping (`src/renderer/app.js`, `src/main/oauth-manager.js`):** Fixed `snake_case` vs `camelCase` mismatch (`clientName`, `clientId`, `redirectUris`) and rejected undefined/invalid client IDs on revoke (`V16-12`).
+- **P0-03 — SQLite Secret Redaction (`src/main/history-store.js`):** Extended redaction to cover `sdro_at_`, `sdro_rt_`, `sdro_code_`, `sdr_csec_`, `sdr_owner_`, `owner_code`, `oauthOwnerCode`, and `Bearer` credentials before persistence (`V16-13`).
+- **P0-04 — Atomic Configuration Persistence (`src/main/config-store.js`):** Replaced direct `fs.writeFileSync` with `atomicWriteJson()` (`.tmp` + `fsyncSync` + `renameSync` + rollback/cleanup) and preserved corrupt `config.json` verbatim alongside `.corrupt.<ts>` backups (`V16-14`).
+- **P0-05 — Complete Quick Tunnel Backend Removal (`src/main/tunnel-manager.js`):** Removed stale `cloudflare_quick` entry from `buildAuthoritativePrereqs()` and `getStatus().modes`, blocked `startCloudflareQuick()`, and deleted 155 lines of unreachable launch code (`V16-15`).
+- **P1-01 — Consistent Shutdown Teardown (`src/main/main.js`, `src/main/tunnel-manager.js`):** `before-quit` now calls `tunnelManager.stop()` before `mcpServer.stop()`, stopping managed Tailscale Funnels as well as Cloudflare tunnels (`V16-16`).
+- **P1-02 — Lifecycle Exponential Backoff (`src/main/lifecycle-manager.js`):** Wired `baseBackoffMs` into bounded exponential retry delays with reset on recovery and timer cancellation on `stop()` (`V16-17`).
+- **P1-03 — Fail-Closed Updater Checksum (`src/main/update-manager.js`, `src/main/main.js`):** Blocked downloads and installer launches lacking valid matching 64-hex SHA-256 verification (`V16-18`).
+- **P1-04 — OAuth Route-Specific Body Caps (`src/main/mcp-server.js`):** Enforced **16 KB** on `/oauth/authorize` and `/oauth/token` and **8 KB** on `/oauth/revoke` (`HTTP 413 payload_too_large`), keeping 64 KB on `/oauth/register` (`V16-19`).
 
 ### Security
-- **Default Secret Masking & Rotation (`BUG-SEC-001`):** Masked static Bearer tokens by default in the UI, added Reveal with 30-second auto-remask and security warning, replaced live tokens in connector snippets with `<YOUR_BEARER_TOKEN>`, added immediate Token Rotation, expanded log redaction to cover OAuth tokens (`sdr_oa_*`, `sdr_or_*`), and added a non-silent legacy-token rotation notice for upgrades from v1.4.x.
+*(Cumulative internal v1.5 Layer 1 remediation shipped inside v1.6.0-RC)*
+- Origin validation returning HTTP `403` pre-routing (DNS rebinding guard).
+- Renderer secret isolation (`sanitizeConfigForRenderer`, masked-by-default secrets, 30 s auto-remask, `<YOUR_BEARER_TOKEN>` placeholder snippets, non-silent legacy rotation notice).
+- Trusted IPC sender/frame validation (`handleTrusted`) across all 59 IPC channels.
+- Strict HTTPS external URL allowlist (`ui:openExternal`).
+- Fail-closed public tunnel authentication (`isPublicExposureRequest` + IPC guards).
+- Fail-closed OAuth scope validation, client-ownership revocation checks, hardened redirect URI validation, loopback-only forwarded header trust, DCR limits (64 KB / 10 URIs / 100 clients / 20 per min), case-preserving RFC 8707 resource URIs, immutable CSRF consent snapshots, atomic `oauth-store.json` writes with refresh family reuse detection, and `tools.js` path hardening (null bytes, UNC, device paths, NTFS ADS).
 
-## [1.4.1] - 2026-12-30
-- Removed `Option A/B/C` onboarding labels and polished Setup Wizard card copy.
+### Removed
+- **Cloudflare Quick Tunnel (`*.trycloudflare.com`):** Removed from onboarding, Dashboard/Tunnel Management UI, `tunnel:start`, `setup:complete`, prerequisite snapshots, and user-facing documentation.
+
+### Known Limitations (v1.6.0-RC)
+- Independent security audit remains pending (not yet security-certified).
+- Live Windows install/uninstall/UAC/GUI walkthrough, live Tailscale Funnel, live Cloudflare Named Tunnel, live GitHub Release update (`> 1.6.0`), and live ChatGPT/Gemini/Claude OAuth 2.1 handshakes require human verification.
+- Installer builds remain unsigned (`signExecutable: false`).
+- `config.json` stores `authToken` and `oauthOwnerCode` in plaintext (atomic writes protect integrity, not encryption at rest).
+
+---
+
+## [1.4.1] - 2026-12-30 *(Latest Published Release)*
+- Removed internal `Option A/B/C` onboarding labels and polished Setup Wizard card copy (`BUG-UI-001`).
 - Embedded custom application icon (`assets/icon.ico`) into NSIS installer and packaged executable.
 
 ## [1.4.0] - 2026-12-30
-- Mandatory Three-Mode Tunnel Onboarding (Tailscale Funnel, Cloudflare Named Tunnel, Cloudflare Quick Tunnel) with strict backend state machine and end-to-end MCP validation gating `READY`.
+- Mandatory Three-Mode Tunnel Onboarding (Tailscale Funnel, Cloudflare Named Tunnel, Cloudflare Quick Tunnel) with strict backend state machine, PowerShell `-EncodedCommand` fix, and end-to-end MCP validation gating `READY`.
 
 ## [1.3.0] - 2026-12-29
 - Audit hardening: `crypto.timingSafeEqual` fail-closed auth, canonical symlink/junction sandbox checks, SQLite WAL history + 6 read-only recovery tools, `shell_run` and `proc_start` disabled by default.
+
+## [1.2.0] - 2026-12-28
+- Dual-tunnel connectivity (Tailscale Funnel + Cloudflare), persistent SQLite session history & AI recovery engine, hardened Bearer auth.
+
+## [1.0.0] - 2026-12-27
+- Initial Windows desktop release of Super-Desktop-Remote.

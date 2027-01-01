@@ -36,6 +36,14 @@
 - [x] Local Windows x64 NSIS build recorded with exact exit code (`0`), size (`95,130,215` bytes), and SHA-256 (`D6E114968D982FA4A2E857995F51A14E331E38AD6056F1A5A83D180BE3F22B1B`).
 - [x] Zero new npm dependencies added (`package.json` / `package-lock.json`).
 
+## 3b. Documentation & Asset Gates
+- [x] `README.md` updated to accurate v1.6.0-RC posture (install, onboarding, tunnels, AI clients, OAuth, security, history, updates, troubleshooting, limitations, build).
+- [x] Original tracked demo GIF (`assets/Super-Desktop-Remote-Demo.gif`) preserved byte-for-byte (`a68ebbc`) and restored in `README.md`.
+- [x] `SECURITY.md` reflects actual protections, plaintext `config.json` limitation, sandbox boundaries, and reporting channel.
+- [x] `CHANGELOG.md` maintains Keep a Changelog format under `[Unreleased] — v1.6.0 Release Candidate` (no fabricated public `v1.5.0` release).
+- [x] Historical v1.6.0 docs carry reconciliation banners pointing to authoritative stabilization reports.
+- [x] All relative Markdown links, image/GIF paths, and internal anchors validated.
+
 ## 4. Required Human & External Gates (NOT YET COMPLETE)
 - [ ] Independent v1.5 Layer 1 (+ v1.6.0 delta) security audit completed.
 - [ ] Actual Windows installation & upgrade cycle tested (including clean config/token/history preservation).

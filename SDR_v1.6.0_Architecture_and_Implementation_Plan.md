@@ -1,5 +1,7 @@
 # Super-Desktop-Remote v1.6.0 — Architecture & Implementation Plan
 
+> **Historical Baseline Note (Reconciled on `release/v1.6.0`):** This plan captures the initial v1.6.0 architecture on `feat/v1.6.0-consumer` (`2b48e39`). Subsequent stabilization fixes (binary `path` contract, camelCase OAuth client UI, SQLite secret redaction, atomic `ConfigStore`, complete Quick Tunnel removal from `TunnelManager`, consistent `before-quit` teardown, bounded exponential backoff, fail-closed updater SHA-256, OAuth route body caps, and centralized `APP_VERSION`) are documented authoritatively in [SDR_v1.6.0_Stabilization_Report.md](SDR_v1.6.0_Stabilization_Report.md) and [README.md](README.md).
+
 **Date:** 2027-01-01  
 **Branch:** `feat/v1.6.0-consumer` (branched cleanly from `main` @ `9574b66d42894d37bf62caa5cd5d9488d39d9c6c`)  
 **Version Boundary:** Builds on the existing v1.5.0 Layer 1 security foundation without altering v1.5 acceptance criteria or claiming independent v1.5 audit completion.
