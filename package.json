@@ -1,13 +1,16 @@
 {
   "name": "super-desktop-remote",
-  "version": "1.4.1",
-  "description": "Self-hosted, zero-quota remote MCP desktop server with live tool-call inspector, screen capture, granular permissions, dual tunnels, and persistent SQLite recovery.",
+  "version": "1.6.0",
+  "description": "Consumer-grade self-hosted Windows remote MCP desktop app with 4-stage guided onboarding, persistent HTTPS tunnels (Tailscale Funnel & Cloudflare Named Tunnel), OAuth 2.1 + PKCE + DCR, intelligent verification engine, Learning Center, in-app updates, and persistent SQLite recovery.",
   "main": "src/main/main.js",
   "author": "Sourish",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node test/verify-v1.4.0.js",
+    "test": "node test/verify-v1.6.0.js",
+    "test:security": "node test/verify-layer1-security.js",
+    "test:v1.5": "node test/verify-v1.5.0.js",
+    "test:v1.4": "node test/verify-v1.4.0.js",
     "test:v1.3": "node test/verify-v1.3.0.js",
     "build": "electron-builder --win nsis --x64",
     "build:dir": "electron-builder --win dir --x64"

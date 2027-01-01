@@ -1,8 +1,13 @@
 const state = {
-  version: '1.4.1',
+  version: '1.6.0',
   config: null,
   server: null,
   tunnel: null,
+  oauth: null,
+  readiness: null,
+  lifecycle: null,
+  update: null,
+  compatReport: null,
   tailscale: null,
   cloudflare: null,
   cloudflareNamed: null,
@@ -14,41 +19,57 @@ const state = {
   toolCalls: [],
   prereqs: [],
   selectedProvider: 'tailscale',
-  wizardSelectedMode: null, // ALWAYS null initially on Screen 1 (no preselection)
-  wizardScreen: 'select',   // 'select' | 'flow'
+  wizardSelectedMode: null, // ALWAYS null initially on Stage 3 (no preselection)
+  wizardScreen: 'welcome',  // 'welcome' | 'compat' | 'select' | 'flow'
   wizardPoll: null,
+  tokenRevealed: false,
+  tokenRevealTimer: null,
+  ephemeralToken: '',
+  ownerCodeRevealed: false,
+  ownerCodeRevealTimer: null,
+  ephemeralOwnerCode: '',
+  activePlatformWizard: null,
 };
 
 function getStateMeta(st) {
   switch (st) {
     case 'READY':
-      return { label: 'READY (Validated)', pill: 'online', box: 'ok', icon: '✓', isReady: true };
+      return { label: 'Ready — Validated', pill: 'online', box: 'ok', icon: '✓', isReady: true };
     case 'FAILED':
-      return { label: 'FAILED', pill: 'danger', box: 'err', icon: '✕', isReady: false };
+      return { label: 'Connection Failed', pill: 'danger', box: 'err', icon: '✕', isReady: false };
+    case 'VALIDATION_TIMEOUT':
+      return { label: 'MCP Validation Timed Out — Retry Available', pill: 'missing', box: 'warn', icon: '!', isReady: false };
     case 'NOT_INSTALLED':
-      return { label: 'NOT INSTALLED', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+      return { label: 'Not Installed', pill: 'missing', box: 'warn', icon: '!', isReady: false };
     case 'INSTALLED':
-      return { label: 'INSTALLED (Not Active)', pill: 'offline', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Installed', pill: 'offline', box: 'warn', icon: '…', isReady: false };
     case 'AUTHENTICATION_REQUIRED':
-      return { label: 'AUTH REQUIRED', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+      return { label: 'Login Required', pill: 'missing', box: 'warn', icon: '!', isReady: false };
     case 'AUTHENTICATING':
-      return { label: 'AUTHENTICATING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Authenticating', pill: 'missing', box: 'warn', icon: '…', isReady: false };
     case 'AUTHENTICATED':
-      return { label: 'AUTHENTICATED (Not Connected)', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+      return { label: 'Authenticated (Not Connected)', pill: 'missing', box: 'warn', icon: '!', isReady: false };
     case 'CONNECTING':
-      return { label: 'CONNECTING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Connecting', pill: 'missing', box: 'warn', icon: '…', isReady: false };
     case 'CONNECTED':
-      return { label: 'CONNECTED (Tunnel Inactive)', pill: 'missing', box: 'warn', icon: '!', isReady: false };
+      return { label: 'Connected', pill: 'missing', box: 'warn', icon: '!', isReady: false };
     case 'ACTIVATING':
-      return { label: 'ACTIVATING...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Activating Tunnel', pill: 'missing', box: 'warn', icon: '…', isReady: false };
     case 'ACTIVE':
-      return { label: 'ACTIVE (Unvalidated)', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Tunnel Active (Unvalidated)', pill: 'missing', box: 'warn', icon: '…', isReady: false };
     case 'VALIDATING':
-      return { label: 'VALIDATING MCP...', pill: 'missing', box: 'warn', icon: '…', isReady: false };
+      return { label: 'Testing MCP Connection', pill: 'missing', box: 'warn', icon: '…', isReady: false };
     case 'STOPPED':
     default:
-      return { label: 'STOPPED', pill: 'offline', box: 'warn', icon: '•', isReady: false };
+      return { label: 'Stopped', pill: 'offline', box: 'warn', icon: '•', isReady: false };
   }
+}
+
+function getVerificationPillClass(verStatus) {
+  if (verStatus === 'Verified' || verStatus === 'Ready') return 'online';
+  if (verStatus === 'Failed' || verStatus === 'Not supported') return 'danger';
+  if (verStatus === 'Requires user action' || verStatus === 'Action required' || verStatus === 'In progress') return 'missing';
+  return 'offline';
 }
 
 const PERM_LABELS = {
@@ -75,12 +96,15 @@ const PERM_LABELS = {
 };
 
 const TAB_TITLES = {
-  dashboard: 'Dashboard & Connect',
-  inspector: 'Live Tool Calls',
-  history: 'History & Recovery',
-  permissions: 'Permissions & Sandbox',
-  logs: 'Live Logs',
-  setup: 'System & Setup',
+  dashboard: 'Dashboard',
+  setup: 'Setup / Onboarding',
+  connections: 'Connections',
+  tunnel: 'Tunnel Management',
+  mcp: 'MCP Server',
+  history: 'Activity / Tool History',
+  learning: 'Learning Center',
+  permissions: 'Settings',
+  about: 'About / Updates',
 };
 
 function $(id) {
@@ -97,16 +121,24 @@ function escapeHtml(s) {
 let toastTimer = null;
 function toast(msg = 'Copied!') {
   const el = $('toast');
+  if (!el) return;
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
 }
 
+function switchTab(tab) {
+  const target = TAB_TITLES[tab] ? tab : 'dashboard';
+  document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
+  document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+  if ($(`tab-${target}`)) $(`tab-${target}`).classList.add('active');
+  if ($('page-title')) $('page-title').textContent = TAB_TITLES[target] || target;
+}
+
 function selectProviderCard(provider) {
-  const valid = ['tailscale', 'cloudflare_named', 'cloudflare_quick'];
-  const normalized = provider === 'cloudflare' ? 'cloudflare_quick' : provider;
-  state.selectedProvider = valid.includes(normalized) ? normalized : 'tailscale';
+  const valid = ['tailscale', 'cloudflare_named'];
+  state.selectedProvider = valid.includes(provider) ? provider : 'tailscale';
   valid.forEach((p) => {
     const card = $(`card-provider-${p}`);
     const panel = $(`panel-${p}`);
@@ -116,16 +148,7 @@ function selectProviderCard(provider) {
   renderStatus();
 }
 
-function selectGuideTab(guide) {
-  const target = guide === 'gemini' ? 'gemini' : 'chatgpt';
-  document.querySelectorAll('.guide-tab').forEach((b) => {
-    b.classList.toggle('active', b.dataset.guide === target);
-  });
-  $('guide-chatgpt').classList.toggle('active', target === 'chatgpt');
-  $('guide-gemini').classList.toggle('active', target === 'gemini');
-}
-
-function renderValidation(report, prefix = 'val') {
+function renderValidation(report, prefix = 'wiz-val') {
   const h = $(`${prefix}-health`);
   const i = $(`${prefix}-init`);
   const t = $(`${prefix}-tools`);
@@ -147,23 +170,150 @@ function renderValidation(report, prefix = 'val') {
   t.textContent = `tools/list: ${report.toolsListOk ? `${report.toolsCount} tools` : 'FAIL'}`;
 }
 
-function renderCloudflareHistory() {
-  const wrap = $('cf-history-list');
-  const activeCf = state.tunnel?.provider === 'cloudflare_quick' && state.tunnel?.running ? state.tunnel.mcpUrl : null;
-  const hist = (state.config?.cloudflareHistory || []).filter((u) => u && u !== activeCf);
-  if (!hist.length) {
-    wrap.innerHTML = '<div class="subtitle">No previous Quick Tunnel URLs recorded yet.</div>';
+function renderReadinessMatrix() {
+  const r = state.readiness;
+  if (!r || !r.stages) return;
+  const setTile = (id, val) => {
+    const el = $(id);
+    if (!el) return;
+    el.className = `pill ${getVerificationPillClass(val)}`;
+    el.textContent = val || 'Not started';
+  };
+  setTile('r-stage-prereqs', r.stages.prerequisites);
+  setTile('r-stage-server', r.stages.mcpServer);
+  setTile('r-stage-tunnel', r.stages.tunnel);
+  setTile('r-stage-oauth', r.stages.oauthInfrastructure);
+  setTile('r-stage-client', r.stages.aiClientHandshake);
+
+  const overallPill = $('dash-readiness-pill');
+  if (overallPill) {
+    if (r.ready) {
+      overallPill.className = 'pill online';
+      overallPill.textContent = 'Ready for AI Client Connection';
+    } else {
+      overallPill.className = 'pill missing';
+      overallPill.textContent = 'Setup / Verification Required';
+    }
+  }
+}
+
+function renderCompatibilityList(targetId, report) {
+  const wrap = $(targetId);
+  if (!wrap) return;
+  if (!report || !Array.isArray(report.checks)) {
+    wrap.innerHTML = '<div class="subtitle">No compatibility check run yet.</div>';
     return;
   }
-  wrap.innerHTML = hist
+  wrap.innerHTML = report.checks
     .map(
-      (u) => `
-      <div class="history-row">
-        <span>${escapeHtml(u)}</span>
-        <span class="pill offline">EXPIRED</span>
+      (c) => `
+      <div class="compat-row">
+        <div>
+          <div class="toggle-title">${escapeHtml(c.label)}</div>
+          <div class="subtitle">${escapeHtml(c.detail)}</div>
+        </div>
+        <span class="pill ${getVerificationPillClass(c.status)}">${escapeHtml(c.status)}</span>
       </div>`
     )
     .join('');
+}
+
+async function runCompatibilityCheckUi(isWizard = false) {
+  if (isWizard && $('wiz-compat-pill')) {
+    $('wiz-compat-pill').className = 'pill missing';
+    $('wiz-compat-pill').textContent = 'Checking...';
+    $('wiz-btn-compat-continue').disabled = true;
+  }
+  try {
+    const report = await window.sdr.checkCompatibility();
+    state.compatReport = report;
+    renderCompatibilityList('wiz-compat-list', report);
+    renderCompatibilityList('tab-compat-list', report);
+    if ($('wiz-compat-pill')) {
+      $('wiz-compat-pill').className = `pill ${getVerificationPillClass(report.overall)}`;
+      $('wiz-compat-pill').textContent = report.overall;
+    }
+    if ($('wiz-btn-compat-continue')) {
+      $('wiz-btn-compat-continue').disabled = !report.canProceed;
+    }
+    state.readiness = await window.sdr.getReadiness();
+    renderReadinessMatrix();
+    return report;
+  } catch (err) {
+    toast(`Compatibility check error: ${err.message}`);
+    return null;
+  }
+}
+
+function renderLifecycleStatus() {
+  const lc = state.lifecycle;
+  const el = $('lifecycle-status-text');
+  if (!el || !lc) return;
+  const statusStr = lc.inRecovery
+    ? 'Reconnecting...'
+    : lc.exhausted
+      ? `Manual recovery required (${lc.lastError || 'retry limit reached'})`
+      : lc.lastError
+        ? `Last issue: ${lc.lastError}`
+        : 'Healthy';
+  el.textContent = `Bounded retries used: ${lc.retryCount || 0} / ${lc.maxRetries || 3} · ${statusStr}`;
+}
+
+function renderUpdateStatus() {
+  const u = state.update;
+  if (!u || !$('update-status-pill')) return;
+  const pill = $('update-status-pill');
+  const msg = $('update-status-msg');
+  const dlBtn = $('btn-update-download');
+  const launchBtn = $('btn-update-launch');
+  const progWrap = $('update-progress-wrap');
+  const shaEl = $('update-sha-text');
+
+  if (u.status === 'checking') {
+    pill.className = 'pill missing';
+    pill.textContent = 'Checking...';
+    msg.textContent = 'Contacting GitHub Releases over HTTPS...';
+  } else if (u.status === 'available') {
+    pill.className = 'pill missing';
+    pill.textContent = `Update v${u.availableVersion} Available`;
+    msg.textContent = `A newer release (v${u.availableVersion}) is available. Your settings, credentials, and history will be preserved.`;
+  } else if (u.status === 'up_to_date') {
+    pill.className = 'pill online';
+    pill.textContent = 'Up to Date';
+    msg.textContent = `You are running the latest version (v${u.currentVersion}). Last checked: ${u.lastCheckedAt ? new Date(u.lastCheckedAt).toLocaleTimeString() : 'just now'}.`;
+  } else if (u.status === 'downloading') {
+    pill.className = 'pill missing';
+    pill.textContent = `Downloading ${u.percent || 0}%`;
+    msg.textContent = `Downloading ${u.assetName || 'installer'}...`;
+  } else if (u.status === 'downloaded') {
+    pill.className = 'pill online';
+    pill.textContent = 'Verified & Ready to Install';
+    msg.textContent = `Downloaded ${u.assetName}. Click "Install Downloaded Update" to run the official Windows installer.`;
+  } else if (u.status === 'error') {
+    pill.className = 'pill danger';
+    pill.textContent = 'Update Error';
+    msg.textContent = u.error || 'Could not check or download update.';
+  } else {
+    pill.className = 'pill offline';
+    pill.textContent = 'Not Checked';
+    msg.textContent = `Current installed version: v${u.currentVersion || '1.6.0'}. Click "Check for Updates" to query GitHub Releases.`;
+  }
+
+  if (progWrap) {
+    const showProg = u.status === 'downloading';
+    progWrap.classList.toggle('hidden', !showProg);
+    if (showProg) {
+      $('update-progress-fill').style.width = `${u.percent || 0}%`;
+      const mb = ((u.bytesDownloaded || 0) / (1024 * 1024)).toFixed(1);
+      const totMb = u.bytesTotal ? ` / ${(u.bytesTotal / (1024 * 1024)).toFixed(1)} MB` : ' MB';
+      $('update-progress-text').textContent = `${u.percent || 0}% (${mb}${totMb})`;
+    }
+  }
+  if (shaEl) {
+    shaEl.textContent = u.verifiedSha256 ? `Verified SHA-256: ${u.verifiedSha256}` : '';
+  }
+  if (dlBtn) dlBtn.classList.toggle('hidden', !(u.status === 'available' && u.assetUrl));
+  if (launchBtn) launchBtn.classList.toggle('hidden', u.status !== 'downloaded');
 }
 
 function renderStatus() {
@@ -172,16 +322,18 @@ function renderStatus() {
   $('txt-server-side').textContent = srvOn ? `MCP :${state.server.port}` : 'MCP Stopped';
   $('btn-toggle-server').textContent = srvOn ? 'Stop Server' : 'Start Server';
   $('btn-toggle-server').className = `btn ${srvOn ? 'danger' : 'primary'}`;
+  if ($('mcp-server-pill')) {
+    $('mcp-server-pill').className = `pill ${srvOn ? 'online' : 'offline'}`;
+    $('mcp-server-pill').textContent = srvOn ? `Running on :${state.server.port}` : 'Stopped';
+  }
 
   const tunnel = state.tunnel || {};
   const modes = tunnel.modes || {};
   const tsState = state.tailscale?.state || modes.tailscale?.state || 'NOT_INSTALLED';
   const cfnState = state.cloudflareNamed?.state || modes.cloudflare_named?.state || 'NOT_INSTALLED';
-  const cfqState = state.cloudflare?.quickState || modes.cloudflare_quick?.state || 'NOT_INSTALLED';
 
   const tsMeta = getStateMeta(tsState);
   const cfnMeta = getStateMeta(cfnState);
-  const cfqMeta = getStateMeta(cfqState);
 
   if ($('card-pill-tailscale')) {
     $('card-pill-tailscale').className = `pill ${tsMeta.pill}`;
@@ -191,33 +343,42 @@ function renderStatus() {
     $('card-pill-cloudflare_named').className = `pill ${cfnMeta.pill}`;
     $('card-pill-cloudflare_named').textContent = cfnMeta.label;
   }
-  if ($('card-pill-cloudflare_quick')) {
-    $('card-pill-cloudflare_quick').className = `pill ${cfqMeta.pill}`;
-    $('card-pill-cloudflare_quick').textContent = cfqMeta.label;
-  }
 
-  // Sidebar + active provider pill (GREEN ONLY WHEN STATE === READY)
   const activeProv = tunnel.provider;
   const activeState = tunnel.state || 'STOPPED';
   const activeMeta = getStateMeta(activeState);
-  if (activeProv && tunnel.running) {
+  const provNames = {
+    tailscale: 'Tailscale Funnel',
+    cloudflare_named: 'Cloudflare Named',
+  };
+  if (activeProv && tunnel.running && provNames[activeProv]) {
     $('dot-tunnel').className = `dot ${activeMeta.isReady ? 'online' : 'warn'}`;
-    const provNames = {
-      tailscale: 'Tailscale Funnel',
-      cloudflare_named: 'Cloudflare Named',
-      cloudflare_quick: 'Cloudflare Quick',
-    };
-    $('txt-tunnel-side').textContent = `${provNames[activeProv] || activeProv} (${activeState})`;
+    $('txt-tunnel-side').textContent = `${provNames[activeProv]} — ${activeMeta.label}`;
     $('active-provider-pill').className = `pill ${activeMeta.pill}`;
-    $('active-provider-pill').textContent = `${provNames[activeProv] || activeProv}: ${activeMeta.label}`;
+    $('active-provider-pill').textContent = `${provNames[activeProv]}: ${activeMeta.label}`;
+    if ($('tunnel-mgmt-pill')) {
+      $('tunnel-mgmt-pill').className = `pill ${activeMeta.pill}`;
+      $('tunnel-mgmt-pill').textContent = `${provNames[activeProv]}: ${activeMeta.label}`;
+    }
   } else {
     $('dot-tunnel').className = 'dot offline';
     $('txt-tunnel-side').textContent = 'Remote Tunnel Offline';
     $('active-provider-pill').className = 'pill offline';
     $('active-provider-pill').textContent = 'No Active Tunnel';
+    if ($('tunnel-mgmt-pill')) {
+      $('tunnel-mgmt-pill').className = 'pill offline';
+      $('tunnel-mgmt-pill').textContent = 'No Active Tunnel';
+    }
   }
 
-  // Option A: Tailscale panel
+  if ($('legacy-token-banner')) {
+    $('legacy-token-banner').classList.toggle('hidden', !state.config?.legacyTokenExposureWarning);
+  }
+  if ($('quick-tunnel-migration-banner')) {
+    $('quick-tunnel-migration-banner').classList.toggle('hidden', !state.config?.migratedFromQuickTunnel);
+  }
+
+  // Tailscale panel
   const isTsRunning = activeProv === 'tailscale' && tunnel.running;
   const pubMcp =
     (activeProv === 'tailscale' ? tunnel.mcpUrl : null) ||
@@ -227,10 +388,11 @@ function renderStatus() {
   $('tunnel-pill').className = `pill ${tsMeta.pill}`;
   $('tunnel-pill').textContent = tsMeta.label;
   $('btn-ts-funnel').textContent = isTsRunning || state.tailscale?.funnelActive ? 'Disable Funnel' : 'Activate Funnel';
+  if ($('btn-retry-ts')) $('btn-retry-ts').classList.toggle('hidden', tsState !== 'VALIDATION_TIMEOUT');
   $('input-public-url').value = pubMcp;
   if ($('ts-error-msg')) $('ts-error-msg').textContent = state.tailscale?.lastError || modes.tailscale?.lastError || '';
 
-  // Option B: Cloudflare Named panel
+  // Cloudflare Named panel
   const isCfnRunning = activeProv === 'cloudflare_named' && tunnel.running;
   const namedCfg = state.config?.cloudflareNamed || {};
   const cfnUrl = state.cloudflareNamed?.mcpUrl || namedCfg.mcpUrl || '';
@@ -257,55 +419,59 @@ function renderStatus() {
   if ($('input-cfn-url')) $('input-cfn-url').value = cfnUrl;
   if ($('btn-cfn-start')) $('btn-cfn-start').classList.toggle('hidden', isCfnRunning);
   if ($('btn-cfn-stop')) $('btn-cfn-stop').classList.toggle('hidden', !isCfnRunning);
+  if ($('btn-retry-cfn')) $('btn-retry-cfn').classList.toggle('hidden', cfnState !== 'VALIDATION_TIMEOUT');
   if ($('cfn-error-msg')) $('cfn-error-msg').textContent = state.cloudflareNamed?.lastError || modes.cloudflare_named?.lastError || '';
 
-  // Option C: Cloudflare Quick panel
-  const isCfqRunning = activeProv === 'cloudflare_quick' && tunnel.running;
-  const cfInstalled = !!state.cloudflare?.installed;
-  $('cf-install-pill').className = `pill ${cfInstalled ? 'offline' : 'missing'}`;
-  $('cf-install-pill').textContent = cfInstalled ? 'BINARY INSTALLED' : 'NOT INSTALLED';
-  $('cf-install-info').textContent = cfInstalled
-    ? `Binary ready (${state.cloudflare.version}) — click Start Quick Tunnel to activate & validate.`
-    : 'Click "Install cloudflared" to download the official SHA-256 verified binary.';
-  $('btn-cf-install').textContent = cfInstalled ? 'Reinstall cloudflared' : 'Install cloudflared';
+  // Dashboard active endpoint
+  const activePersistentUrl =
+    (activeProv === 'tailscale' && tunnel.running && tunnel.mcpUrl) ||
+    (activeProv === 'cloudflare_named' && tunnel.running && tunnel.mcpUrl) ||
+    (state.selectedProvider === 'cloudflare_named' ? cfnUrl : pubMcp) ||
+    '';
+  if ($('dash-active-endpoint')) $('dash-active-endpoint').value = activePersistentUrl;
 
-  $('cf-state-pill').className = `pill ${cfqMeta.pill}`;
-  $('cf-state-pill').textContent = cfqMeta.label;
-  $('btn-cf-start').classList.toggle('hidden', isCfqRunning);
-  $('btn-cf-stop').classList.toggle('hidden', !isCfqRunning);
+  // Local URL & Masked Static Bearer Token (P0-02: never read raw token from state.config)
+  if ($('input-local-url')) $('input-local-url').value = state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
+  if ($('input-token')) {
+    if (state.tokenRevealed && state.ephemeralToken) {
+      $('input-token').type = 'text';
+      $('input-token').value = state.ephemeralToken;
+      $('btn-toggle-token').textContent = 'Hide';
+      if ($('token-reveal-warn')) $('token-reveal-warn').classList.remove('hidden');
+    } else {
+      $('input-token').type = 'password';
+      $('input-token').value = '••••••••••••••••••••••••';
+      $('btn-toggle-token').textContent = 'Reveal';
+      if ($('token-reveal-warn')) $('token-reveal-warn').classList.add('hidden');
+    }
+  }
 
-  const cfMcpUrl = isCfqRunning ? tunnel.mcpUrl || '' : '';
-  $('input-cf-url').value = cfMcpUrl;
-  renderValidation(modes.cloudflare_quick?.validation || (activeProv === 'cloudflare_quick' ? tunnel.lastValidation : null), 'val');
-  renderCloudflareHistory();
-
-  // Common URLs & Snippets
-  $('input-local-url').value = state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
-  $('input-token').value = state.config?.authToken || '';
-
-  const activeUrl =
-    (state.selectedProvider === 'cloudflare_quick' && cfMcpUrl) ||
-    (state.selectedProvider === 'cloudflare_named' && cfnUrl) ||
-    (state.selectedProvider === 'tailscale' && pubMcp) ||
-    tunnel.mcpUrl ||
-    state.server?.localUrl ||
-    'http://127.0.0.1:8787/mcp';
-  const tok = state.config?.authToken || '';
-  $('snippet-json').value = JSON.stringify(
-    {
-      mcpServers: {
-        'super-desktop-remote': {
-          url: activeUrl,
-          headers: state.config?.requireAuth ? { Authorization: `Bearer ${tok}` } : {},
+  const activeUrl = activePersistentUrl || state.server?.localUrl || 'http://127.0.0.1:8787/mcp';
+  if ($('snippet-json')) {
+    $('snippet-json').value = JSON.stringify(
+      {
+        mcpServers: {
+          'super-desktop-remote': {
+            url: activeUrl,
+            headers: state.config?.requireAuth ? { Authorization: 'Bearer <YOUR_BEARER_TOKEN>' } : {},
+          },
         },
       },
-    },
-    null,
-    2
-  );
-  const authHeader = state.config?.requireAuth ? ` -H "Authorization: Bearer ${tok}"` : '';
-  const healthUrl = activeUrl.replace(/\/mcp$/, '/health');
-  $('snippet-curl').value = `curl "${healthUrl}"\n\ncurl -X POST "${activeUrl}" -H "Content-Type: application/json"${authHeader} -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"tools/list\\"}"`;
+      null,
+      2
+    );
+  }
+  if ($('snippet-curl')) {
+    const authHeader = state.config?.requireAuth ? ' -H "Authorization: Bearer <YOUR_BEARER_TOKEN>"' : '';
+    const healthUrl = activeUrl.replace(/\/mcp$/, '/health');
+    $('snippet-curl').value = `curl "${healthUrl}"\n\ncurl -X POST "${activeUrl}" -H "Content-Type: application/json"${authHeader} -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"tools/list\\"}"`;
+  }
+
+  renderOAuthPanel();
+  renderPlatformCards();
+  renderReadinessMatrix();
+  renderLifecycleStatus();
+  renderUpdateStatus();
 }
 
 function renderStats() {
@@ -319,6 +485,7 @@ function renderStats() {
 
 function renderToolCalls() {
   const wrap = $('tool-calls-list');
+  if (!wrap) return;
   if (!state.toolCalls.length) {
     wrap.innerHTML = '<div class="empty-state">No tool calls yet. Connect an AI client or click "Test Screenshot" above.</div>';
     return;
@@ -352,6 +519,7 @@ function renderPermissions() {
   if (!state.config) return;
   $('chk-require-auth').checked = !!state.config.requireAuth;
   $('chk-sandbox').checked = !!state.config.sandboxEnabled;
+  if ($('chk-auto-reconnect')) $('chk-auto-reconnect').checked = state.config.autoReconnectTunnel !== false;
 
   const rootsWrap = $('roots-list');
   const roots = state.config.allowedRoots || [];
@@ -403,8 +571,9 @@ function renderPermissions() {
 }
 
 function renderLogs() {
-  const filter = $('log-filter').value;
+  const filter = $('log-filter')?.value || 'ALL';
   const el = $('log-console');
+  if (!el) return;
   const list = state.logs.filter((l) => filter === 'ALL' || l.level === filter);
   el.innerHTML = list
     .map((l) => {
@@ -417,39 +586,42 @@ function renderLogs() {
 
 function renderPrereqs() {
   const wrap = $('prereqs-list');
+  if (!wrap) return;
   wrap.innerHTML = state.prereqs
     .map((p) => {
-      const pillCls = p.status === 'ready' ? 'online' : 'missing';
-      const label = p.status === 'ready' ? 'READY' : p.status === 'signin' ? 'SIGN IN NEEDED' : 'MISSING';
+      const pillCls =
+        p.status === 'ready'
+          ? 'online'
+          : p.status === 'danger'
+            ? 'danger'
+            : p.status === 'missing' || p.status === 'warn' || p.status === 'signin'
+              ? 'missing'
+              : 'offline';
+      const label = p.statusLabel || (p.status === 'ready' ? 'Ready' : p.status === 'missing' ? 'Not Installed' : 'Action Needed');
       return `
         <div class="prereq-row">
           <div>
             <div class="toggle-title">${escapeHtml(p.name)} <span class="subtitle">(${escapeHtml(p.version)})</span></div>
             <div class="toggle-desc">${escapeHtml(p.note)}</div>
           </div>
-          <span class="pill ${pillCls}">${label}</span>
+          <span class="pill ${pillCls}">${escapeHtml(label)}</span>
         </div>
       `;
     })
     .join('');
 }
 
-/* ---------- ENDPOINT TEST HELPER ---------- */
 async function runEndpointTest(url, provider = null) {
   try {
-    toast('Testing MCP endpoint...');
+    toast('Verifying MCP endpoint...');
     const report = await window.sdr.testEndpoint({ url: url || undefined, provider });
-    if (provider === 'cloudflare_quick') renderValidation(report, 'val');
     if (state.wizardScreen === 'flow') renderValidation(report, 'wiz-val');
     const fresh = await window.sdr.getState();
     Object.assign(state, fresh);
     renderStatus();
     if (state.wizardScreen === 'flow') await updateWizardStatus();
-    if (report.ok) {
-      toast(`Validated READY! ${report.toolsCount} tools available.`);
-    } else {
-      toast(`Validation failed: ${report.error || 'check logs'}`);
-    }
+    if (report.ok) toast(`Verified READY! ${report.toolsCount} tools available.`);
+    else toast(`Verification failed: ${report.error || 'check logs'}`);
     return report;
   } catch (err) {
     toast(`Test failed: ${err.message}`);
@@ -457,9 +629,9 @@ async function runEndpointTest(url, provider = null) {
   }
 }
 
-/* ---------- MANDATORY THREE-MODE SETUP WIZARD ---------- */
+/* ---------- v1.6.0 FOUR-STAGE GUIDED ONBOARDING WIZARD ---------- */
 function selectWizardMode(mode) {
-  const valid = ['tailscale', 'cloudflare_named', 'cloudflare_quick'];
+  const valid = ['tailscale', 'cloudflare_named'];
   state.wizardSelectedMode = valid.includes(mode) ? mode : null;
   valid.forEach((m) => {
     const card = $(`wiz-opt-${m}`);
@@ -468,28 +640,48 @@ function selectWizardMode(mode) {
     card.classList.toggle('active', isSel);
     card.setAttribute('aria-checked', isSel ? 'true' : 'false');
   });
-  $('wiz-btn-continue').disabled = !state.wizardSelectedMode;
+  if ($('wiz-btn-continue')) $('wiz-btn-continue').disabled = !state.wizardSelectedMode;
+}
+
+function updateWizardStepper(screen) {
+  const order = { welcome: 1, compat: 2, select: 3, flow: 4 };
+  const cur = order[screen] || 1;
+  [1, 2, 3, 4].forEach((n) => {
+    const el = $(`wiz-step-${n}`);
+    if (!el) return;
+    el.classList.toggle('active', n === cur);
+    el.classList.toggle('done', n < cur);
+  });
 }
 
 function showWizardScreen(screen) {
-  state.wizardScreen = screen === 'flow' ? 'flow' : 'select';
-  $('wiz-screen-select').classList.toggle('hidden', state.wizardScreen !== 'select');
-  $('wiz-screen-flow').classList.toggle('hidden', state.wizardScreen !== 'flow');
-  if (state.wizardScreen === 'flow') {
-    ['tailscale', 'cloudflare_named', 'cloudflare_quick'].forEach((m) => {
+  const valid = ['welcome', 'compat', 'select', 'flow'];
+  state.wizardScreen = valid.includes(screen) ? screen : 'welcome';
+  valid.forEach((sc) => {
+    const el = $(`wiz-screen-${sc}`);
+    if (el) el.classList.toggle('hidden', state.wizardScreen !== sc);
+  });
+  updateWizardStepper(state.wizardScreen);
+
+  if (state.wizardScreen === 'welcome') {
+    $('wiz-header-sub').textContent = 'Install → Connect → Verify → Ready';
+  } else if (state.wizardScreen === 'compat') {
+    $('wiz-header-sub').textContent = 'Stage 2 of 4 · System Compatibility Check';
+    runCompatibilityCheckUi(true);
+  } else if (state.wizardScreen === 'select') {
+    $('wiz-header-sub').textContent = 'Stage 3 of 4 · Choose Your Persistent HTTPS Tunnel';
+  } else if (state.wizardScreen === 'flow') {
+    ['tailscale', 'cloudflare_named'].forEach((m) => {
       const el = $(`wiz-flow-${m}`);
       if (el) el.classList.toggle('hidden', state.wizardSelectedMode !== m);
     });
     const labels = {
-      tailscale: 'Tailscale Funnel (Permanent HTTPS)',
-      cloudflare_named: 'Cloudflare Named Tunnel (Permanent HTTPS)',
-      cloudflare_quick: 'Cloudflare Quick Tunnel (Temporary HTTPS · No Account)',
+      tailscale: 'Stage 4 of 4 · Tailscale Funnel (Recommended · Permanent HTTPS)',
+      cloudflare_named: 'Stage 4 of 4 · Cloudflare Named Tunnel (Fallback · Permanent HTTPS)',
     };
-    $('wiz-header-sub').textContent = labels[state.wizardSelectedMode] || '';
+    $('wiz-header-sub').textContent = labels[state.wizardSelectedMode] || 'Stage 4 of 4 · Connect & Verify';
     $('wiz-flow-error').textContent = '';
     updateWizardStatus();
-  } else {
-    $('wiz-header-sub').textContent = 'Choose one remote tunnel mode to configure and validate your MCP endpoint.';
   }
 }
 
@@ -499,8 +691,8 @@ function renderWizardStateBanner(st, desc, errText, validation) {
   box.className = `wizard-check-box ${meta.box}`;
   $('wiz-state-icon').textContent = meta.icon;
   $('wiz-state-title').textContent = meta.isReady
-    ? 'Tunnel Validated & READY'
-    : `Current State: ${st}`;
+    ? 'Tunnel Ready — Validated'
+    : `Status: ${meta.label}`;
   $('wiz-state-pill').className = `pill ${meta.pill}`;
   $('wiz-state-pill').textContent = meta.label;
   $('wiz-state-desc').textContent = desc;
@@ -509,6 +701,7 @@ function renderWizardStateBanner(st, desc, errText, validation) {
 
   // STRICT: Finish enabled ONLY when backend state === READY
   $('wiz-btn-finish').disabled = !meta.isReady;
+  if ($('wiz-btn-retry-val')) $('wiz-btn-retry-val').classList.toggle('hidden', st !== 'VALIDATION_TIMEOUT');
   $('wiz-btn-retry').classList.toggle('hidden', st !== 'FAILED');
 }
 
@@ -523,43 +716,44 @@ async function updateWizardStatus() {
 
     const binPill = $('wiz-ts-bin-pill');
     binPill.className = `pill ${ts.installed ? 'offline' : 'missing'}`;
-    binPill.textContent = ts.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
+    binPill.textContent = ts.installed ? 'Installed' : 'Not Installed';
     $('wiz-ts-bin-desc').textContent = ts.installed
       ? `Tailscale binary detected (${ts.path}). Next: sign in and connect this PC to your Tailnet.`
-      : 'Tailscale is not installed yet. Click "Install Tailscale" to launch the Windows installer.';
+      : 'Tailscale is not installed yet. Click "Install Tailscale" and approve the Windows UAC prompt.';
 
     const connPill = $('wiz-ts-conn-pill');
     if (ts.connected) {
       connPill.className = 'pill offline';
-      connPill.textContent = 'DEVICE CONNECTED';
-      $('wiz-ts-conn-desc').textContent = `Connected to Tailnet as ${ts.dnsName}. Next: activate Funnel & validate MCP.`;
+      connPill.textContent = 'Connected';
+      $('wiz-ts-conn-desc').textContent = `Connected to Tailnet as ${ts.dnsName}. Next: activate Funnel & verify MCP.`;
     } else if (ts.authenticated) {
       connPill.className = 'pill missing';
-      connPill.textContent = 'AUTHENTICATED (DISCONNECTED)';
+      connPill.textContent = 'Authenticated (Disconnected)';
       $('wiz-ts-conn-desc').textContent = 'Account authenticated, but this Windows device is not connected to Tailnet yet.';
     } else {
       connPill.className = 'pill missing';
-      connPill.textContent = 'AUTH REQUIRED';
+      connPill.textContent = 'Login Required';
       $('wiz-ts-conn-desc').textContent = 'Sign in to your Tailscale account and connect this Windows PC.';
     }
     $('wiz-ts-url').value = ts.funnelActive && ts.mcpUrl ? ts.mcpUrl : '';
 
     const descMap = {
-      NOT_INSTALLED: 'Tailscale is not installed. Install it first.',
+      NOT_INSTALLED: 'Tailscale is not installed. Click Install Tailscale first.',
       INSTALLED: 'Binary installed, but authentication & Tailnet connection are required.',
       AUTHENTICATION_REQUIRED: 'Binary installed. Sign in to your Tailscale account to continue.',
       AUTHENTICATING: 'Waiting for Tailscale browser sign-in to complete...',
       AUTHENTICATED: 'Signed in, but Windows device is disconnected from Tailnet.',
       CONNECTING: 'Connecting Windows device to Tailnet...',
-      CONNECTED: 'Connected to Tailnet. Click "Activate & Validate Funnel" to expose and verify MCP.',
+      CONNECTED: 'Connected to Tailnet. Click "Activate & Verify Funnel" to expose and verify MCP.',
       ACTIVATING: 'Activating Tailscale Funnel...',
-      ACTIVE: 'Funnel active, awaiting MCP endpoint validation.',
-      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
-      READY: `Validated permanent HTTPS endpoint: ${ts.mcpUrl}`,
-      FAILED: ts.lastError || 'Tailscale Funnel activation or MCP validation failed.',
+      ACTIVE: 'Funnel active, awaiting live MCP endpoint verification.',
+      VALIDATING: 'Testing /health, initialize, and tools/list over HTTPS...',
+      VALIDATION_TIMEOUT: 'Tailscale Funnel is active, but initial MCP verification timed out. Click "Retry Verification".',
+      READY: `Verified permanent HTTPS endpoint: ${ts.mcpUrl}`,
+      FAILED: ts.lastError || 'Tailscale Funnel activation or MCP verification failed.',
       STOPPED: 'Tailscale Funnel is stopped.',
     };
-    renderWizardStateBanner(ts.state, descMap[ts.state] || ts.state, ts.lastError, ts.validation);
+    renderWizardStateBanner(ts.state, descMap[ts.state] || getStateMeta(ts.state).label, ts.lastError, ts.validation);
     return;
   }
 
@@ -570,14 +764,14 @@ async function updateWizardStatus() {
 
     const binPill = $('wiz-cfn-bin-pill');
     binPill.className = `pill ${cfn.installed ? 'offline' : 'missing'}`;
-    binPill.textContent = cfn.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
+    binPill.textContent = cfn.installed ? 'Installed' : 'Not Installed';
     $('wiz-cfn-bin-desc').textContent = cfn.installed
-      ? `cloudflared detected (${cfn.path}). Installing the binary does NOT authenticate Cloudflare.`
-      : 'cloudflared is not installed yet. Download the official SHA-256 verified binary.';
+      ? `cloudflared detected (${cfn.path}). Next: sign in to Cloudflare.`
+      : 'cloudflared is not installed yet. Click "Install cloudflared" to download the SHA-256 verified binary.';
 
     const authPill = $('wiz-cfn-auth-pill');
     authPill.className = `pill ${cfn.authenticated ? 'offline' : 'missing'}`;
-    authPill.textContent = cfn.authenticated ? 'AUTHENTICATED' : 'AUTH REQUIRED';
+    authPill.textContent = cfn.authenticated ? 'Authenticated' : 'Login Required';
     $('wiz-cfn-auth-desc').textContent = cfn.authenticated
       ? `Cloudflare account authorized (${(cfn.tunnels || []).length} existing tunnel(s) found). Configure name & hostname below.`
       : 'Click "Cloudflare Login" to authorize your Cloudflare zone via browser.';
@@ -589,57 +783,25 @@ async function updateWizardStatus() {
     const descMap = {
       NOT_INSTALLED: 'Download cloudflared first.',
       AUTHENTICATION_REQUIRED: 'Binary installed. Cloudflare account login is required before configuring a Named Tunnel.',
-      AUTHENTICATING: 'Waiting for Cloudflare browser login (cloudflared tunnel login)...',
-      AUTHENTICATED: 'Authenticated. Enter a Tunnel Name and Hostname, then click "Configure & Route DNS".',
-      INSTALLED: 'Named Tunnel configured. Click "Activate & Validate" to start and verify MCP.',
-      STOPPED: 'Named Tunnel configured but stopped. Click "Activate & Validate".',
+      AUTHENTICATING: 'Waiting for Cloudflare browser login...',
+      AUTHENTICATED: 'Authenticated. Enter a Tunnel Name and Hostname, then click "Save & Route DNS".',
+      INSTALLED: 'Named Tunnel configured. Click "Activate & Verify" to start and verify MCP.',
+      STOPPED: 'Named Tunnel configured but stopped. Click "Activate & Verify".',
       ACTIVATING: 'Starting Cloudflare Named Tunnel and waiting for edge registration...',
-      ACTIVE: 'Named Tunnel connected, awaiting MCP validation.',
-      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
-      READY: `Validated permanent HTTPS endpoint: ${cfn.mcpUrl}`,
-      FAILED: cfn.lastError || 'Cloudflare Named Tunnel setup or MCP validation failed.',
+      ACTIVE: 'Named Tunnel connected, awaiting live MCP verification.',
+      VALIDATING: 'Testing /health, initialize, and tools/list over HTTPS...',
+      VALIDATION_TIMEOUT: 'Named Tunnel is active, but initial MCP verification timed out. Click "Retry Verification".',
+      READY: `Verified permanent HTTPS endpoint: ${cfn.mcpUrl}`,
+      FAILED: cfn.lastError || 'Cloudflare Named Tunnel setup or MCP verification failed.',
     };
-    renderWizardStateBanner(cfn.state, descMap[cfn.state] || cfn.state, cfn.lastError, cfn.validation);
-    return;
-  }
-
-  if (mode === 'cloudflare_quick') {
-    const cf = await window.sdr.getCloudflareInfo();
-    state.cloudflare = cf;
-    const st = cf.quickState || state.tunnel?.modes?.cloudflare_quick?.state || 'NOT_INSTALLED';
-    const qSlot = state.tunnel?.modes?.cloudflare_quick || {};
-    renderStatus();
-
-    const binPill = $('wiz-cfq-bin-pill');
-    binPill.className = `pill ${cf.installed ? 'offline' : 'missing'}`;
-    binPill.textContent = cf.installed ? 'BINARY INSTALLED' : 'NOT INSTALLED';
-    $('wiz-cfq-bin-desc').textContent = cf.installed
-      ? `cloudflared ready (${cf.version}). No Cloudflare login required — click "Start & Validate Quick Tunnel".`
-      : 'Download the official SHA-256 verified cloudflared binary. No account login required.';
-
-    $('wiz-cfq-url').value = qSlot.endpointUrl || '';
-    $('wiz-cfq-session').textContent = state.tunnel?.sessionStartedAt && state.tunnel?.provider === 'cloudflare_quick'
-      ? `Temporary session started: ${new Date(state.tunnel.sessionStartedAt).toLocaleString()} (expires on stop/restart · JSON-only)`
-      : 'Temporary URL expires when tunnel stops or app restarts (JSON-only, no SSE).';
-
-    const descMap = {
-      NOT_INSTALLED: 'Download cloudflared first (no Cloudflare account required).',
-      INSTALLED: 'Binary installed. Click "Start & Validate Quick Tunnel" to generate and verify a temporary URL.',
-      STOPPED: 'Quick Tunnel stopped. Click "Start & Validate Quick Tunnel".',
-      ACTIVATING: 'Starting Quick Tunnel and capturing temporary trycloudflare.com URL...',
-      ACTIVE: 'Temporary URL captured, awaiting MCP validation.',
-      VALIDATING: 'Validating /health, initialize, and tools/list over HTTPS...',
-      READY: `Validated temporary HTTPS endpoint: ${qSlot.endpointUrl}`,
-      FAILED: qSlot.lastError || 'Quick Tunnel start or MCP validation failed.',
-    };
-    renderWizardStateBanner(st, descMap[st] || st, qSlot.lastError, qSlot.validation);
+    renderWizardStateBanner(cfn.state, descMap[cfn.state] || getStateMeta(cfn.state).label, cfn.lastError, cfn.validation);
   }
 }
 
 function openWizard() {
   $('setup-wizard').classList.remove('hidden');
-  selectWizardMode(null); // STRICT: zero preselection on Screen 1
-  showWizardScreen('select');
+  selectWizardMode(null); // STRICT: zero preselection
+  showWizardScreen('welcome');
   clearInterval(state.wizardPoll);
   state.wizardPoll = setInterval(() => {
     if (!$('setup-wizard').classList.contains('hidden') && state.wizardScreen === 'flow') {
@@ -655,14 +817,11 @@ function closeWizard() {
 
 function wireUi() {
   document.querySelectorAll('.nav-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tab = btn.dataset.tab;
-      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
-      $(`tab-${tab}`).classList.add('active');
-      $('page-title').textContent = TAB_TITLES[tab] || tab;
-    });
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  document.querySelectorAll('[data-jump-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.jumpTab));
   });
 
   document.querySelectorAll('[data-copy-from]').forEach((btn) => {
@@ -674,39 +833,31 @@ function wireUi() {
     });
   });
 
-  // Three-mode Dashboard provider cards
+  // Two-option persistent tunnel cards
   $('card-provider-tailscale').addEventListener('click', () => selectProviderCard('tailscale'));
   $('card-provider-cloudflare_named').addEventListener('click', () => selectProviderCard('cloudflare_named'));
-  $('card-provider-cloudflare_quick').addEventListener('click', () => selectProviderCard('cloudflare_quick'));
 
-  // Guide tabs
-  document.querySelectorAll('.guide-tab').forEach((btn) => {
-    btn.addEventListener('click', () => selectGuideTab(btn.dataset.guide));
-  });
+  // Migration banner actions
+  if ($('btn-migration-setup')) {
+    $('btn-migration-setup').addEventListener('click', () => openWizard());
+  }
+  if ($('btn-migration-dismiss')) {
+    $('btn-migration-dismiss').addEventListener('click', async () => {
+      state.config = await window.sdr.updateConfig({ migratedFromQuickTunnel: false });
+      renderStatus();
+    });
+  }
 
-  // Alert banner actions
-  $('btn-dismiss-banner').addEventListener('click', () => $('cf-new-url-banner').classList.add('hidden'));
-  $('btn-banner-copy').addEventListener('click', async () => {
-    const u = $('input-cf-url').value;
-    if (!u) return;
-    await window.sdr.copyText(u);
-    toast('New Cloudflare MCP URL copied!');
-  });
-  $('btn-banner-chatgpt').addEventListener('click', () => {
-    selectProviderCard('cloudflare_quick');
-    selectGuideTab('chatgpt');
-    $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  });
-  $('btn-banner-gemini').addEventListener('click', () => {
-    selectProviderCard('cloudflare_quick');
-    selectGuideTab('gemini');
-    $('cf-guides-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  });
-  $('btn-banner-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value, 'cloudflare_quick'));
-
-  // Mandatory 3-Mode Setup Wizard handlers
+  // 4-Stage Guided Setup Wizard handlers
   $('btn-open-wizard').addEventListener('click', openWizard);
   $('btn-reopen-wizard').addEventListener('click', openWizard);
+  if ($('btn-run-compat-tab')) $('btn-run-compat-tab').addEventListener('click', () => runCompatibilityCheckUi(false));
+
+  $('wiz-btn-get-started').addEventListener('click', () => showWizardScreen('compat'));
+  $('wiz-btn-recheck-compat').addEventListener('click', () => runCompatibilityCheckUi(true));
+  $('wiz-btn-back-welcome').addEventListener('click', () => showWizardScreen('welcome'));
+  $('wiz-btn-compat-continue').addEventListener('click', () => showWizardScreen('select'));
+  $('wiz-btn-back-compat').addEventListener('click', () => showWizardScreen('compat'));
 
   document.querySelectorAll('[data-wiz-mode]').forEach((card) => {
     card.addEventListener('click', () => selectWizardMode(card.dataset.wizMode));
@@ -724,6 +875,8 @@ function wireUi() {
     closeWizard();
     toast('Setup cancelled (not marked complete)');
   };
+  $('wiz-btn-cancel-welcome').addEventListener('click', handleWizardCancel);
+  $('wiz-btn-cancel-compat').addEventListener('click', handleWizardCancel);
   $('wiz-btn-cancel-select').addEventListener('click', handleWizardCancel);
   $('wiz-btn-cancel-flow').addEventListener('click', handleWizardCancel);
   $('wiz-btn-back-select').addEventListener('click', () => showWizardScreen('select'));
@@ -733,6 +886,8 @@ function wireUi() {
       state.config = await window.sdr.completeSetup(state.wizardSelectedMode);
       selectProviderCard(state.wizardSelectedMode);
       closeWizard();
+      state.readiness = await window.sdr.getReadiness();
+      renderReadinessMatrix();
       toast('Setup verified & complete!');
     } catch (err) {
       $('wiz-flow-error').textContent = err.message;
@@ -740,17 +895,22 @@ function wireUi() {
     }
   });
 
+  $('wiz-btn-retry-val').addEventListener('click', async () => {
+    const m = state.wizardSelectedMode;
+    const u = m === 'tailscale' ? $('wiz-ts-url').value : $('wiz-cfn-url').value;
+    await runEndpointTest(u, m);
+  });
+
   $('wiz-btn-retry').addEventListener('click', async () => {
     const m = state.wizardSelectedMode;
     if (m === 'tailscale') $('wiz-btn-activate-ts').click();
     else if (m === 'cloudflare_named') $('wiz-btn-activate-cfn').click();
-    else if (m === 'cloudflare_quick') $('wiz-btn-start-cfq').click();
   });
 
-  // Path A (Tailscale) Wizard actions
+  // Tailscale Wizard actions
   $('wiz-btn-install-ts').addEventListener('click', async () => {
     const res = await window.sdr.installTailscale();
-    toast(res.ok ? 'Tailscale installer launched' : `Install error: ${res.stderr}`);
+    toast(res.ok ? 'Tailscale installer launched (approve Windows UAC if prompted)' : `Install error: ${res.stderr}`);
   });
   $('wiz-btn-login-ts').addEventListener('click', async () => {
     try {
@@ -765,7 +925,8 @@ function wireUi() {
     $('wiz-flow-error').textContent = '';
     try {
       state.tunnel = await window.sdr.startTunnel('tailscale');
-      state.config = (await window.sdr.getState()).config;
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       await updateWizardStatus();
     } catch (err) {
       $('wiz-flow-error').textContent = err.message;
@@ -774,7 +935,7 @@ function wireUi() {
   });
   $('wiz-btn-recheck-ts').addEventListener('click', updateWizardStatus);
 
-  // Path B (Cloudflare Named) Wizard actions
+  // Cloudflare Named Wizard actions
   $('wiz-btn-install-cfn').addEventListener('click', async () => {
     try {
       toast('Downloading & verifying cloudflared...');
@@ -799,7 +960,8 @@ function wireUi() {
       const tunnelName = $('wiz-cfn-name').value.trim();
       const hostname = $('wiz-cfn-host').value.trim();
       const saved = await window.sdr.configureCloudflareNamed({ tunnelName, hostname });
-      state.config = (await window.sdr.getState()).config;
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       $('wiz-cfn-url').value = saved.mcpUrl || '';
       await updateWizardStatus();
       toast('Named Tunnel & DNS configured!');
@@ -811,6 +973,8 @@ function wireUi() {
     $('wiz-flow-error').textContent = '';
     try {
       state.tunnel = await window.sdr.startTunnel('cloudflare_named');
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       await updateWizardStatus();
     } catch (err) {
       $('wiz-flow-error').textContent = err.message;
@@ -819,52 +983,177 @@ function wireUi() {
   });
   $('wiz-btn-recheck-cfn').addEventListener('click', updateWizardStatus);
 
-  // Path C (Cloudflare Quick) Wizard actions
-  $('wiz-btn-install-cfq').addEventListener('click', async () => {
-    try {
-      toast('Downloading & verifying cloudflared...');
-      await window.sdr.installCloudflared();
-      await updateWizardStatus();
-      toast('cloudflared ready — start Quick Tunnel now');
-    } catch (err) {
-      $('wiz-flow-error').textContent = err.message;
+  // Narrowly-scoped Secret Reveal / Copy IPC (P0-02: 30s auto-remask)
+  $('btn-toggle-token').addEventListener('click', async () => {
+    clearTimeout(state.tokenRevealTimer);
+    if (state.tokenRevealed) {
+      state.tokenRevealed = false;
+      state.ephemeralToken = '';
+      renderStatus();
+      return;
     }
-  });
-  $('wiz-btn-start-cfq').addEventListener('click', async () => {
-    $('wiz-flow-error').textContent = '';
-    try {
-      toast('Starting & validating Quick Tunnel...');
-      state.tunnel = await window.sdr.startTunnel('cloudflare_quick');
-      state.config = (await window.sdr.getState()).config;
-      await updateWizardStatus();
-    } catch (err) {
-      $('wiz-flow-error').textContent = err.message;
-      await updateWizardStatus();
+    const res = await window.sdr.revealToken();
+    state.ephemeralToken = res?.token || '';
+    state.tokenRevealed = Boolean(state.ephemeralToken);
+    if (state.tokenRevealed) {
+      state.tokenRevealTimer = setTimeout(() => {
+        state.tokenRevealed = false;
+        state.ephemeralToken = '';
+        renderStatus();
+      }, 30000);
     }
-  });
-  $('wiz-btn-recheck-cfq').addEventListener('click', async () => {
-    const u = $('wiz-cfq-url').value;
-    if (u) await runEndpointTest(u, 'cloudflare_quick');
-    else await updateWizardStatus();
-  });
-
-  // Token & Server
-  $('btn-toggle-token').addEventListener('click', () => {
-    const inp = $('input-token');
-    const isPwd = inp.type === 'password';
-    inp.type = isPwd ? 'text' : 'password';
-    $('btn-toggle-token').textContent = isPwd ? 'Hide' : 'Show';
-  });
-
-  $('btn-regen-token').addEventListener('click', async () => {
-    state.config = await window.sdr.regenerateToken();
     renderStatus();
-    toast('New token generated');
   });
+
+  $('btn-copy-token').addEventListener('click', async () => {
+    await window.sdr.copyToken();
+    toast('Bearer credential copied to clipboard');
+  });
+
+  const handleRotateToken = async () => {
+    if (!window.confirm('Rotate Static Bearer Token? The previous token will be invalidated immediately and any clients using it will need the new token.')) {
+      return;
+    }
+    state.config = await window.sdr.rotateToken();
+    state.tokenRevealed = false;
+    state.ephemeralToken = '';
+    clearTimeout(state.tokenRevealTimer);
+    renderStatus();
+    toast('Bearer token rotated — previous token invalidated');
+  };
+  $('btn-regen-token').addEventListener('click', handleRotateToken);
+  if ($('btn-legacy-rotate')) $('btn-legacy-rotate').addEventListener('click', handleRotateToken);
+  if ($('btn-legacy-dismiss')) {
+    $('btn-legacy-dismiss').addEventListener('click', async () => {
+      state.config = await window.sdr.updateConfig({ legacyTokenExposureWarning: false });
+      renderStatus();
+    });
+  }
+
+  // OAuth 2.1 Controls
+  if ($('select-auth-mode')) {
+    $('select-auth-mode').addEventListener('change', async (e) => {
+      state.config = await window.sdr.updateConfig({ authMode: e.target.value });
+      renderStatus();
+      toast('Authentication mode updated');
+    });
+  }
+  if ($('btn-reveal-owner-code')) {
+    $('btn-reveal-owner-code').addEventListener('click', async () => {
+      clearTimeout(state.ownerCodeRevealTimer);
+      if (state.ownerCodeRevealed) {
+        state.ownerCodeRevealed = false;
+        state.ephemeralOwnerCode = '';
+        renderOAuthPanel();
+        return;
+      }
+      const res = await window.sdr.revealOwnerCode();
+      state.ephemeralOwnerCode = res?.ownerCode || '';
+      state.ownerCodeRevealed = Boolean(state.ephemeralOwnerCode);
+      if (state.ownerCodeRevealed) {
+        state.ownerCodeRevealTimer = setTimeout(() => {
+          state.ownerCodeRevealed = false;
+          state.ephemeralOwnerCode = '';
+          renderOAuthPanel();
+        }, 30000);
+      }
+      renderOAuthPanel();
+    });
+  }
+  if ($('btn-copy-owner-code')) {
+    $('btn-copy-owner-code').addEventListener('click', async () => {
+      await window.sdr.copyOwnerCode();
+      toast('OAuth Owner Approval Code copied');
+    });
+  }
+  if ($('btn-rotate-owner-code')) {
+    $('btn-rotate-owner-code').addEventListener('click', async () => {
+      state.config = await window.sdr.oauthRotateOwnerCode();
+      state.ownerCodeRevealed = false;
+      state.ephemeralOwnerCode = '';
+      clearTimeout(state.ownerCodeRevealTimer);
+      renderOAuthPanel();
+      toast('OAuth Owner Approval Code rotated');
+    });
+  }
+  if ($('btn-oauth-revoke-all')) {
+    $('btn-oauth-revoke-all').addEventListener('click', async () => {
+      if (!window.confirm('Revoke all active OAuth 2.1 access and refresh tokens? Connected clients will need to re-authorize.')) return;
+      const res = await window.sdr.oauthRevokeAll();
+      state.oauth = res.summary || (await window.sdr.oauthSummary());
+      renderOAuthPanel();
+      toast(`Revoked ${res.revokedTokens || 0} OAuth token(s)`);
+    });
+  }
+
+  // Platform Setup Wizard triggers
+  document.querySelectorAll('[data-open-platform]').forEach((btn) => {
+    btn.addEventListener('click', () => openPlatformWizard(btn.dataset.openPlatform));
+  });
+  if ($('pw-btn-back')) $('pw-btn-back').addEventListener('click', closePlatformWizard);
+  if ($('pw-btn-close')) $('pw-btn-close').addEventListener('click', closePlatformWizard);
+  if ($('pw-btn-run-test')) $('pw-btn-run-test').addEventListener('click', runPlatformWizardTest);
+
+  // Learning Center & About links
+  if ($('btn-learning-chatgpt-video')) {
+    $('btn-learning-chatgpt-video').addEventListener('click', () => {
+      window.sdr.openExternal('https://www.youtube.com/watch?v=3t7ezOTAfwg');
+    });
+  }
+  if ($('btn-open-github')) {
+    $('btn-open-github').addEventListener('click', () => {
+      window.sdr.openExternal('https://github.com/sourish987/Super-Desktop-Remote/releases');
+    });
+  }
+
+  // Updater controls
+  if ($('btn-update-check')) {
+    $('btn-update-check').addEventListener('click', async () => {
+      state.update = await window.sdr.updateCheck();
+      renderUpdateStatus();
+    });
+  }
+  if ($('btn-update-download')) {
+    $('btn-update-download').addEventListener('click', async () => {
+      state.update = await window.sdr.updateDownload();
+      renderUpdateStatus();
+    });
+  }
+  if ($('btn-update-launch')) {
+    $('btn-update-launch').addEventListener('click', async () => {
+      try {
+        await window.sdr.updateLaunchInstaller();
+        toast('Official Windows installer launched');
+      } catch (err) {
+        toast(`Launch error: ${err.message}`);
+      }
+    });
+  }
+
+  // Bounded Lifecycle Reconnect
+  if ($('btn-lifecycle-reconnect')) {
+    $('btn-lifecycle-reconnect').addEventListener('click', async () => {
+      try {
+        toast('Attempting bounded tunnel reconnect...');
+        const res = await window.sdr.lifecycleReconnect(state.selectedProvider);
+        const fresh = await window.sdr.getState();
+        Object.assign(state, fresh);
+        renderStatus();
+        toast(res.ok ? 'Tunnel reconnected & verified!' : `Reconnect status: ${res.error || res.reason}`);
+      } catch (err) {
+        toast(`Reconnect error: ${err.message}`);
+      }
+    });
+  }
+
+  // Retry Verification buttons
+  if ($('btn-retry-ts')) $('btn-retry-ts').addEventListener('click', () => runEndpointTest($('input-public-url').value, 'tailscale'));
+  if ($('btn-retry-cfn')) $('btn-retry-cfn').addEventListener('click', () => runEndpointTest($('input-cfn-url').value, 'cloudflare_named'));
 
   $('btn-toggle-server').addEventListener('click', async () => {
     if (state.server?.running) state.server = await window.sdr.stopServer();
     else state.server = await window.sdr.startServer();
+    state.readiness = await window.sdr.getReadiness();
     renderStatus();
   });
 
@@ -872,29 +1161,29 @@ function wireUi() {
     try {
       await window.sdr.testScreenshot();
       toast('Screenshot captured!');
-      document.querySelector('[data-tab="inspector"]').click();
+      switchTab('mcp');
     } catch (err) {
       toast(`Capture error: ${err.message}`);
     }
   });
 
-  // Dashboard Option A: Tailscale actions
+  // Tailscale Tunnel Management actions
   $('btn-test-ts').addEventListener('click', () => runEndpointTest($('input-public-url').value, 'tailscale'));
   $('btn-ts-funnel').addEventListener('click', async () => {
     if ((state.tunnel?.provider === 'tailscale' && state.tunnel?.running) || state.tailscale?.funnelActive) {
       state.tunnel = await window.sdr.stopTunnel('tailscale');
-      state.tailscale = await window.sdr.getTailscaleInfo();
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       renderStatus();
       toast('Tailscale Funnel disabled');
       return;
     }
     try {
       state.tunnel = await window.sdr.startTunnel('tailscale');
-      state.tailscale = await window.sdr.getTailscaleInfo();
-      state.config = (await window.sdr.getState()).config;
-      $('cf-new-url-banner').classList.add('hidden');
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       renderStatus();
-      toast(state.tunnel.state === 'READY' ? 'Tailscale Funnel READY!' : `Tailscale state: ${state.tunnel.state}`);
+      toast(state.tunnel.state === 'READY' ? 'Tailscale Funnel READY!' : `Tailscale state: ${getStateMeta(state.tunnel.state).label}`);
     } catch (err) {
       state.tailscale = await window.sdr.getTailscaleInfo();
       renderStatus();
@@ -902,13 +1191,13 @@ function wireUi() {
     }
   });
 
-  // Dashboard Option B: Cloudflare Named actions
+  // Cloudflare Named Tunnel Management actions
   $('btn-cfn-install').addEventListener('click', async () => {
     try {
       toast('Installing & verifying cloudflared...');
       await window.sdr.installCloudflared();
-      state.cloudflare = await window.sdr.getCloudflareInfo();
-      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       renderStatus();
       toast('cloudflared installed!');
     } catch (err) {
@@ -942,76 +1231,42 @@ function wireUi() {
     try {
       toast('Starting Cloudflare Named Tunnel...');
       state.tunnel = await window.sdr.startTunnel('cloudflare_named');
-      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+      const fresh = await window.sdr.getState();
+      Object.assign(state, fresh);
       renderStatus();
-      toast(state.tunnel.state === 'READY' ? 'Named Tunnel READY!' : `Named Tunnel state: ${state.tunnel.state}`);
+      toast(state.tunnel.state === 'READY' ? 'Named Tunnel READY!' : `Named Tunnel state: ${getStateMeta(state.tunnel.state).label}`);
     } catch (err) {
       toast(err.message);
     }
   });
   $('btn-cfn-stop').addEventListener('click', async () => {
     state.tunnel = await window.sdr.stopTunnel('cloudflare_named');
-    state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
+    const fresh = await window.sdr.getState();
+    Object.assign(state, fresh);
     renderStatus();
     toast('Named Tunnel stopped');
   });
   $('btn-cfn-test').addEventListener('click', () => runEndpointTest($('input-cfn-url').value, 'cloudflare_named'));
 
-  // Dashboard Option C: Cloudflare Quick actions
-  $('btn-cf-install').addEventListener('click', async () => {
-    $('cf-progress-wrap').classList.remove('hidden');
-    $('cf-progress-fill').style.width = '2%';
-    $('cf-progress-text').textContent = 'Starting download...';
-    try {
-      await window.sdr.installCloudflared();
-      state.cloudflare = await window.sdr.getCloudflareInfo();
-      state.cloudflareNamed = await window.sdr.getCloudflareNamedInfo();
-      state.prereqs = await window.sdr.checkPrereqs();
-      renderStatus();
-      renderPrereqs();
-      toast('cloudflared installed!');
-    } catch (err) {
-      $('cf-progress-text').textContent = `Install failed: ${err.message}`;
-      toast(`Install failed: ${err.message}`);
-    }
-  });
-
-  $('btn-cf-start').addEventListener('click', async () => {
-    try {
-      toast('Starting Cloudflare Quick Tunnel...');
-      const res = await window.sdr.startTunnel('cloudflare_quick');
-      state.tunnel = res;
-      state.cloudflare = await window.sdr.getCloudflareInfo();
-      state.config = (await window.sdr.getState()).config;
-      renderStatus();
-      if (res.urlChanged) {
-        $('cf-new-url-banner').classList.remove('hidden');
-        toast('New temporary URL — update your connector!');
-      } else {
-        toast(res.state === 'READY' ? 'Quick Tunnel READY!' : `Quick Tunnel state: ${res.state}`);
-      }
-    } catch (err) {
-      toast(`Cloudflare error: ${err.message}`);
-    }
-  });
-
-  $('btn-cf-stop').addEventListener('click', async () => {
-    state.tunnel = await window.sdr.stopTunnel('cloudflare_quick');
-    state.cloudflare = await window.sdr.getCloudflareInfo();
-    renderStatus();
-    toast('Quick Tunnel stopped');
-  });
-
-  $('btn-cf-test').addEventListener('click', () => runEndpointTest($('input-cf-url').value, 'cloudflare_quick'));
-
-  // Security & Permissions
+  // Settings & Permissions
   $('chk-require-auth').addEventListener('change', async (e) => {
-    state.config = await window.sdr.updateConfig({ requireAuth: e.target.checked });
-    renderStatus();
+    try {
+      state.config = await window.sdr.updateConfig({ requireAuth: e.target.checked });
+      renderStatus();
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      toast(err.message);
+    }
   });
   $('chk-sandbox').addEventListener('change', async (e) => {
     state.config = await window.sdr.updateConfig({ sandboxEnabled: e.target.checked });
   });
+  if ($('chk-auto-reconnect')) {
+    $('chk-auto-reconnect').addEventListener('change', async (e) => {
+      state.config = await window.sdr.updateConfig({ autoReconnectTunnel: e.target.checked });
+      toast(`Auto-reconnect: ${e.target.checked ? 'Enabled' : 'Disabled'}`);
+    });
+  }
   $('btn-add-root').addEventListener('click', async () => {
     state.config = await window.sdr.addAllowedRoot();
     renderPermissions();
@@ -1028,9 +1283,8 @@ function wireUi() {
   $('log-filter').addEventListener('change', renderLogs);
 
   $('btn-recheck-prereqs').addEventListener('click', async () => {
-    state.prereqs = await window.sdr.checkPrereqs();
-    state.tailscale = await window.sdr.getTailscaleInfo();
-    state.cloudflare = await window.sdr.getCloudflareInfo();
+    const fresh = await window.sdr.getState();
+    Object.assign(state, fresh);
     renderPrereqs();
     renderStatus();
     toast('Status refreshed');
@@ -1066,14 +1320,29 @@ function wireEvents() {
   });
   window.sdr.onEvent('event:tunnel_status', (s) => {
     state.tunnel = s;
+    if (Array.isArray(s?.prereqs)) {
+      state.prereqs = s.prereqs;
+      renderPrereqs();
+    }
     renderStatus();
   });
   window.sdr.onEvent('event:prereq_progress', (p) => {
     if (p.id === 'cloudflared') {
-      $('cf-progress-wrap').classList.remove('hidden');
-      $('cf-progress-fill').style.width = `${p.percent || 0}%`;
-      $('cf-progress-text').textContent = `${p.percent || 0}% — ${p.status || ''}`;
+      if ($('cf-progress-wrap')) {
+        $('cf-progress-wrap').classList.remove('hidden');
+        $('cf-progress-fill').style.width = `${p.percent || 0}%`;
+        $('cf-progress-text').textContent = `${p.percent || 0}% — ${p.status || ''}`;
+      }
+      if ($('wiz-cf-progress-wrap')) {
+        $('wiz-cf-progress-wrap').classList.remove('hidden');
+        $('wiz-cf-progress-fill').style.width = `${p.percent || 0}%`;
+        $('wiz-cf-progress-text').textContent = `${p.percent || 0}% — ${p.status || ''}`;
+      }
     }
+  });
+  window.sdr.onEvent('event:update_progress', (u) => {
+    state.update = u;
+    renderUpdateStatus();
   });
 }
 
@@ -1283,13 +1552,351 @@ function wireHistoryUi() {
   });
 }
 
+/* ---------- OAUTH 2.1 CONTROLS & CLOUD LLM PLATFORM SETUP WIZARDS ---------- */
+function getPlatformPillClass(statusLabel) {
+  if (statusLabel === 'Connected' || statusLabel === 'Ready to Connect') return 'online';
+  if (statusLabel === 'Validation Failed') return 'danger';
+  if (
+    statusLabel === 'Configuration Required' ||
+    statusLabel === 'Authentication Required' ||
+    statusLabel === 'Testing Connection' ||
+    statusLabel === 'Retry Available'
+  ) {
+    return 'missing';
+  }
+  return 'offline';
+}
+
+function getActiveMcpEndpointForPlatform() {
+  return (
+    (state.tunnel?.running && state.tunnel?.mcpUrl) ||
+    state.tailscale?.mcpUrl ||
+    state.config?.permanentMcpUrl ||
+    state.cloudflareNamed?.mcpUrl ||
+    state.server?.localUrl ||
+    'http://127.0.0.1:8787/mcp'
+  );
+}
+
+function renderOAuthPanel() {
+  if (!$('select-auth-mode')) return;
+  const authMode = state.config?.authMode || 'hybrid';
+  $('select-auth-mode').value = authMode;
+
+  const modePill = $('oauth-mode-pill');
+  if (modePill) {
+    if (!state.config?.requireAuth) {
+      modePill.className = 'pill danger';
+      modePill.textContent = 'Auth Disabled (Unsafe on Public Tunnel)';
+    } else if (authMode === 'oauth_only') {
+      modePill.className = 'pill online';
+      modePill.textContent = 'OAuth 2.1 Only (Strict)';
+    } else if (authMode === 'static_bearer') {
+      modePill.className = 'pill missing';
+      modePill.textContent = 'Static Bearer Only (ChatGPT/Gemini OAuth Disabled)';
+    } else {
+      modePill.className = 'pill online';
+      modePill.textContent = 'OAuth 2.1 + Bearer Ready';
+    }
+  }
+
+  if ($('input-owner-code')) {
+    if (state.ownerCodeRevealed && state.ephemeralOwnerCode) {
+      $('input-owner-code').type = 'text';
+      $('input-owner-code').value = state.ephemeralOwnerCode;
+      $('btn-reveal-owner-code').textContent = 'Hide';
+      if ($('owner-code-warn')) $('owner-code-warn').classList.remove('hidden');
+    } else {
+      $('input-owner-code').type = 'password';
+      $('input-owner-code').value = '••••••••••••••••';
+      $('btn-reveal-owner-code').textContent = 'Reveal';
+      if ($('owner-code-warn')) $('owner-code-warn').classList.add('hidden');
+    }
+  }
+
+  const summary = state.oauth || { clients: [], activeAccessTokens: 0, activeRefreshTokens: 0 };
+  const clients = Array.isArray(summary.clients) ? summary.clients : [];
+  if ($('oauth-client-count')) $('oauth-client-count').textContent = String(clients.length);
+  if ($('oauth-token-count')) {
+    $('oauth-token-count').textContent = `${summary.activeAccessTokens || 0} active access token(s) · ${summary.activeRefreshTokens || 0} refresh token(s)`;
+  }
+  const wrap = $('oauth-clients-list');
+  if (!wrap) return;
+  if (!clients.length) {
+    wrap.innerHTML =
+      '<div class="subtitle">No OAuth 2.1 clients registered yet. Clients register automatically via DCR when connecting from ChatGPT, Gemini, or Claude.</div>';
+    return;
+  }
+  wrap.innerHTML = clients
+    .map(
+      (c) => `
+      <div class="oauth-client-row">
+        <div>
+          <b>${escapeHtml(c.client_name || 'OAuth Client')}</b>
+          <span class="subtitle">(${escapeHtml(c.client_id)}) · ${escapeHtml((c.redirect_uris || [])[0] || '')}</span>
+        </div>
+        <button type="button" class="btn danger sm" data-revoke-client="${escapeHtml(c.client_id)}">Revoke</button>
+      </div>`
+    )
+    .join('');
+
+  wrap.querySelectorAll('[data-revoke-client]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const cid = btn.dataset.revokeClient;
+      const res = await window.sdr.oauthRevokeClient(cid);
+      state.oauth = res.summary || (await window.sdr.oauthSummary());
+      renderOAuthPanel();
+      toast('OAuth client revoked');
+    });
+  });
+}
+
+function renderPlatformCards() {
+  const conns = state.config?.platformConnections || {};
+  const hasPublicHttps = Boolean(state.tunnel?.running && /^https:\/\//i.test(state.tunnel?.mcpUrl || ''));
+  const authMode = state.config?.authMode || 'hybrid';
+
+  ['chatgpt', 'gemini', 'claude'].forEach((p) => {
+    const saved = conns[p] || {};
+    let statusLabel = saved.status || 'Not Configured';
+    if (statusLabel === 'Not Configured' && hasPublicHttps) {
+      if ((p === 'chatgpt' || p === 'gemini') && authMode === 'static_bearer') {
+        statusLabel = 'Authentication Required';
+      } else {
+        statusLabel = 'Ready to Connect';
+      }
+    }
+    const pill = $(`plat-status-${p}`);
+    if (pill) {
+      pill.className = `pill ${getPlatformPillClass(statusLabel)}`;
+      pill.textContent = statusLabel;
+    }
+    const meta = $(`plat-meta-${p}`);
+    if (meta) {
+      meta.textContent = saved.lastTestedAt
+        ? `Tested ${new Date(saved.lastTestedAt).toLocaleTimeString()} · ${saved.toolsCount || 0} tools`
+        : hasPublicHttps
+          ? 'Public HTTPS active'
+          : 'Start a persistent HTTPS tunnel first';
+    }
+  });
+}
+
+function buildPlatformWizardHtml(platform) {
+  if (platform === 'chatgpt') {
+    return `
+      <div class="info-strip">
+        <b>Authentication Compatibility:</b> ChatGPT custom MCP connectors support <b>OAuth 2.1 + PKCE</b> or <b>No authentication</b> — ChatGPT does <b>not</b> expose a direct Static Bearer Token field in its connector UI. Super-Desktop-Remote v1.6.0 includes a full built-in OAuth 2.1 + PKCE + Dynamic Client Registration server so ChatGPT connects securely. <b>Never select "No authentication" on a public tunnel to bypass OAuth.</b>
+      </div>
+      <div class="cf-step-box">
+        <div class="card-head">
+          <h4>Step-by-Step ChatGPT Custom MCP Setup</h4>
+          <button type="button" class="btn secondary sm" id="pw-btn-chatgpt-video">ChatGPT — Setup Video</button>
+        </div>
+        <ol class="guide-list">
+          <li>Ensure a <b>persistent HTTPS tunnel</b> is active (Tailscale Funnel or Cloudflare Named Tunnel) and Authentication Mode is set to <b>Hybrid</b> or <b>OAuth 2.1 Only</b>.</li>
+          <li>In ChatGPT web (Business, Enterprise, or Edu workspace with <i>Create plugins with MCPs</i> permission), open <b>Settings → Plugins</b> (or <b>Plugins → + → Add custom MCP server</b>).</li>
+          <li>Paste your active <b>HTTPS MCP Endpoint URL</b> shown above (ending in <code>/mcp</code>).</li>
+          <li>Select <b>OAuth</b> as the authentication method. ChatGPT automatically discovers <code>/.well-known/oauth-protected-resource</code>, registers via DCR (<code>/oauth/register</code>), and opens your local consent screen.</li>
+          <li>On the Super-Desktop-Remote OAuth consent page, paste your <b>Local PC Owner Approval Code</b> (click <b>Copy Owner Code</b> below) and click <b>Approve &amp; Authorize</b>.</li>
+          <li>Return to ChatGPT, confirm tools appear (e.g., <code>get_system_stats</code>), and test a read-only call.</li>
+        </ol>
+        <div class="row-gap" style="margin-top:10px;">
+          <button type="button" class="btn secondary sm" id="pw-copy-owner-code">Copy Owner Approval Code</button>
+        </div>
+      </div>
+      <div class="cf-step-box">
+        <h4>Troubleshooting (ChatGPT)</h4>
+        <ul class="guide-list">
+          <li><b>401 Unauthorized:</b> Verify Authentication Mode is <b>Hybrid</b> or <b>OAuth 2.1 Only</b>, and re-authorize if you revoked OAuth tokens.</li>
+          <li><b>DCR / Discovery Error:</b> Run <b>Connection &amp; Tools Test</b> below and confirm <code>OAuth 2.1 Metadata: OK</code> and <code>DCR: OK</code> over public HTTPS.</li>
+        </ul>
+      </div>
+    `;
+  }
+
+  if (platform === 'gemini') {
+    return `
+      <div class="cf-warning-strip">
+        <b>Google Gemini Eligibility &amp; Developer Mode Notice:</b> Consumer Custom Connected Apps in the Gemini web app currently require: <b>18+</b>, located in the <b>United States</b>, a <b>personal Google Account</b> (not Workspace/school), <b>Gemini Apps Activity ON</b>, and <b>English UI</b> (added on web at <code>gemini.google.com</code>, usable on web &amp; mobile). <b>Gemini Developer Mode</b> is for debugging, schema inspection, and testing custom apps — it does <b>not</b> bypass geographic or account eligibility restrictions. For programmatic access outside consumer Connected Apps, use the <b>Gemini API</b> with an MCP client bridge.
+      </div>
+      <div class="cf-step-box">
+        <h4>Step-by-Step Google Gemini Custom Connected App Setup</h4>
+        <ol class="guide-list">
+          <li>Ensure a <b>persistent HTTPS tunnel</b> is active (Tailscale Funnel or Cloudflare Named Tunnel) and Authentication Mode is set to <b>Hybrid</b> or <b>OAuth 2.1 Only</b>.</li>
+          <li>Open <b>gemini.google.com</b> on desktop web → <b>Settings → Connected Apps → Custom apps → Add a custom app</b> (or <b>Customize → Connectors → + Custom</b>).</li>
+          <li>Enter a name (e.g., <code>Super-Desktop-Remote</code>) and paste your active <b>HTTPS MCP Endpoint URL</b> (ending in <code>/mcp</code>).</li>
+          <li><b>OAuth 2.1 + DCR (Automatic):</b> Gemini discovers <code>/.well-known/oauth-authorization-server</code> and uses Dynamic Client Registration (<code>/oauth/register</code>) with Google redirect domains (<code>*.googleusercontent.com</code>).</li>
+          <li>When prompted on your Super-Desktop-Remote OAuth consent screen, paste your <b>Local PC Owner Approval Code</b> and click <b>Approve &amp; Authorize</b>.</li>
+          <li><b>Manual OAuth Fallback:</b> If your Gemini UI shows <i>Advanced features → Show more</i> asking for Client ID/Secret, register a client via <code>POST /oauth/register</code> or use OAuth 2.1 DCR discovery directly.</li>
+        </ol>
+        <div class="row-gap" style="margin-top:10px;">
+          <button type="button" class="btn secondary sm" id="pw-copy-owner-code">Copy Owner Approval Code</button>
+        </div>
+      </div>
+      <div class="cf-step-box">
+        <h4>Troubleshooting (Google Gemini)</h4>
+        <ul class="guide-list">
+          <li><b>Custom Apps Option Missing:</b> Check US/18+/personal Google Account/English UI/Gemini Apps Activity requirements above (Developer Mode will not unlock regional availability).</li>
+        </ul>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="info-strip">
+      <b>Authentication Compatibility:</b> Claude Custom Remote MCP Connectors support <b>both</b> built-in <b>OAuth 2.1 + PKCE + DCR</b> and <b>API Key</b> authentication (<code>Send as: Authorization: Bearer</code>, where Claude automatically prepends <code>Bearer </code>). Never use "No sign-in" on a public tunnel.
+    </div>
+    <div class="cf-step-box">
+      <h4>Step-by-Step Claude Custom Connector Setup</h4>
+      <ol class="guide-list">
+        <li>Ensure a <b>persistent HTTPS tunnel</b> is active (Tailscale Funnel or Cloudflare Named Tunnel).</li>
+        <li><b>Claude Pro / Max (Individual):</b> Open Claude → <b>Connectors → + Add → Add custom connector</b>.</li>
+        <li><b>Claude Team / Enterprise:</b> Open <b>Organization settings → Connectors → Add → Custom → Web</b>.</li>
+        <li>Paste your active <b>HTTPS MCP Endpoint URL</b> shown above (ending in <code>/mcp</code>).</li>
+        <li><b>Method 1 — OAuth 2.1 (Recommended):</b> Choose <b>OAuth</b>, let Claude discover OAuth 2.1 + DCR automatically, and approve with your <b>Local PC Owner Approval Code</b>.</li>
+        <li><b>Method 2 — API Key (Static Bearer):</b> Choose <b>API key</b>, click <b>Copy Bearer Credential</b> below, paste the raw token, and select <b>Send as → <code>Authorization: Bearer</code></b> (Claude prepends <code>Bearer </code> automatically).</li>
+      </ol>
+      <div class="row-gap" style="margin-top:10px;">
+        <button type="button" class="btn secondary sm" id="pw-copy-owner-code">Copy Owner Approval Code</button>
+        <button type="button" class="btn secondary sm" id="pw-copy-bearer">Copy Bearer Credential</button>
+      </div>
+    </div>
+    <div class="cf-step-box">
+      <h4>Troubleshooting (Claude)</h4>
+      <ul class="guide-list">
+        <li><b>401 with API Key:</b> Ensure Authentication Mode is <b>Hybrid</b> or <b>Static Bearer Only</b>, and verify you did not paste the word <code>Bearer</code> twice (Claude adds it automatically).</li>
+        <li><b>Rotated Token:</b> If you clicked <b>Rotate Token</b>, update your Claude connector API key with the newly copied credential.</li>
+      </ul>
+    </div>
+  `;
+}
+
+function openPlatformWizard(platform) {
+  const metaMap = {
+    chatgpt: {
+      title: 'ChatGPT — Custom MCP Setup Wizard',
+      subtitle: 'Connect Super-Desktop-Remote to ChatGPT using OAuth 2.1 + PKCE + DCR.',
+      authBadge: 'OAuth 2.1 + PKCE + DCR Required',
+    },
+    gemini: {
+      title: 'Google Gemini — Custom MCP Setup Wizard',
+      subtitle: 'Connect Super-Desktop-Remote to Gemini Custom Connected Apps & Developer Mode.',
+      authBadge: 'OAuth 2.1 + PKCE + DCR · Manual Fallback',
+    },
+    claude: {
+      title: 'Claude — Custom MCP Setup Wizard',
+      subtitle: 'Connect Super-Desktop-Remote to Claude via OAuth 2.1 or API Key Bearer.',
+      authBadge: 'OAuth 2.1 + PKCE or API Key Bearer',
+    },
+  };
+  const info = metaMap[platform] || metaMap.chatgpt;
+  state.activePlatformWizard = platform;
+
+  $('pw-title').textContent = info.title;
+  $('pw-subtitle').textContent = info.subtitle;
+  $('pw-auth-badge').textContent = info.authBadge;
+
+  const ep = getActiveMcpEndpointForPlatform();
+  $('pw-endpoint-url').value = ep;
+  const isHttps = /^https:\/\//i.test(ep);
+  $('pw-endpoint-note').textContent = isHttps
+    ? 'Persistent HTTPS tunnel active — ready for cloud platform setup.'
+    : 'Currently showing local loopback URL. Activate Tailscale Funnel or Cloudflare Named Tunnel in Tunnel Management first.';
+
+  const savedStatus = state.config?.platformConnections?.[platform]?.status || (isHttps ? 'Ready to Connect' : 'Configuration Required');
+  $('pw-status-pill').className = `pill ${getPlatformPillClass(savedStatus)}`;
+  $('pw-status-pill').textContent = savedStatus;
+
+  $('pw-dynamic-content').innerHTML = buildPlatformWizardHtml(platform);
+
+  const videoBtn = $('pw-btn-chatgpt-video');
+  if (videoBtn) {
+    videoBtn.addEventListener('click', () => {
+      window.sdr.openExternal('https://www.youtube.com/watch?v=3t7ezOTAfwg');
+    });
+  }
+  const copyOwnerBtn = $('pw-copy-owner-code');
+  if (copyOwnerBtn) {
+    copyOwnerBtn.addEventListener('click', async () => {
+      await window.sdr.copyOwnerCode();
+      toast('OAuth Owner Approval Code copied');
+    });
+  }
+  const copyBearerBtn = $('pw-copy-bearer');
+  if (copyBearerBtn) {
+    copyBearerBtn.addEventListener('click', async () => {
+      await window.sdr.copyToken();
+      toast('Bearer credential copied (paste directly into Claude API Key)');
+    });
+  }
+
+  ['pw-chk-health', 'pw-chk-oauth', 'pw-chk-dcr', 'pw-chk-init', 'pw-chk-tools'].forEach((id) => {
+    const el = $(id);
+    if (el) el.className = 'val-chip';
+  });
+  $('pw-chk-health').textContent = '/health: —';
+  $('pw-chk-oauth').textContent = 'OAuth 2.1 Metadata: —';
+  $('pw-chk-dcr').textContent = 'DCR: —';
+  $('pw-chk-init').textContent = 'initialize: —';
+  $('pw-chk-tools').textContent = 'tools/list: —';
+  $('pw-test-msg').textContent = 'Click "Run Connection & Tools Test" to verify endpoint reachability, OAuth 2.1 discovery, and MCP tools.';
+
+  $('platform-wizard-modal').classList.remove('hidden');
+}
+
+function closePlatformWizard() {
+  state.activePlatformWizard = null;
+  $('platform-wizard-modal').classList.add('hidden');
+  renderPlatformCards();
+}
+
+async function runPlatformWizardTest() {
+  const platform = state.activePlatformWizard;
+  if (!platform) return;
+  $('pw-status-pill').className = 'pill missing';
+  $('pw-status-pill').textContent = 'Testing Connection';
+  $('pw-test-msg').textContent = 'Running /health, OAuth 2.1 metadata discovery, initialize, tools/list, and sample tool check...';
+
+  try {
+    const res = await window.sdr.testPlatformConnection(platform);
+    const oauthOk = res.oauthProtectedResourceOk && res.oauthServerMetadataOk;
+    $('pw-chk-health').className = `val-chip ${res.healthOk ? 'ok' : 'fail'}`;
+    $('pw-chk-health').textContent = `/health: ${res.healthOk ? 'OK' : 'FAIL'}`;
+    $('pw-chk-oauth').className = `val-chip ${oauthOk ? 'ok' : 'fail'}`;
+    $('pw-chk-oauth').textContent = `OAuth 2.1 Metadata: ${oauthOk ? 'OK' : 'FAIL'}`;
+    $('pw-chk-dcr').className = `val-chip ${res.dcrSupported ? 'ok' : 'fail'}`;
+    $('pw-chk-dcr').textContent = `DCR: ${res.dcrSupported ? 'OK' : 'FAIL'}`;
+    $('pw-chk-init').className = `val-chip ${res.initializeOk ? 'ok' : 'fail'}`;
+    $('pw-chk-init').textContent = `initialize: ${res.initializeOk ? 'OK' : 'FAIL'}`;
+    $('pw-chk-tools').className = `val-chip ${res.toolsListOk ? 'ok' : 'fail'}`;
+    $('pw-chk-tools').textContent = `tools/list: ${res.toolsListOk ? `${res.toolsCount} tools` : 'FAIL'}`;
+
+    $('pw-status-pill').className = `pill ${getPlatformPillClass(res.status)}`;
+    $('pw-status-pill').textContent = res.status;
+    $('pw-test-msg').textContent = res.error
+      ? `${res.status}: ${res.error}`
+      : `${res.status} — Endpoint ${res.endpoint} verified (${res.toolsCount} MCP tools discovered). Complete authorization inside ${platform.toUpperCase()} to finish connecting.`;
+
+    const fresh = await window.sdr.getState();
+    Object.assign(state, fresh);
+    renderPlatformCards();
+    renderReadinessMatrix();
+  } catch (err) {
+    $('pw-status-pill').className = 'pill danger';
+    $('pw-status-pill').textContent = 'Validation Failed';
+    $('pw-test-msg').textContent = `Test failed: ${err.message}`;
+  }
+}
+
 (async function init() {
   wireUi();
   wireHistoryUi();
   wireEvents();
   const initial = await window.sdr.getState();
   Object.assign(state, initial);
-  selectProviderCard(state.config?.preferredProvider || 'tailscale');
+  const pref = state.config?.preferredProvider;
+  selectProviderCard(pref === 'cloudflare_named' ? 'cloudflare_named' : 'tailscale');
   renderStats();
   renderToolCalls();
   renderPermissions();

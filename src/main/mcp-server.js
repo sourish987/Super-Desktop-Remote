@@ -2,6 +2,7 @@ const http = require('http');
 const crypto = require('crypto');
 const eventBus = require('./event-bus');
 const { getEnabledTools, executeTool } = require('./tools');
+const { AUTH_MODES } = require('./config-store');
 
 const SUPPORTED_PROTOCOL_VERSIONS = [
   '2025-11-25',
@@ -11,10 +12,24 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
 ];
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
+const WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_block',
+  'create_directory',
+  'delete_path',
+  'run_command',
+  'start_process',
+  'kill_process',
+  'set_clipboard',
+  'focus_window',
+  'link_recovery_run',
+]);
+
 class McpHttpServer {
-  constructor(configStore, historyStore = null) {
+  constructor(configStore, historyStore = null, oauthManager = null) {
     this.configStore = configStore;
     this.historyStore = historyStore;
+    this.oauthManager = oauthManager;
     this.server = null;
     this.running = false;
     this.port = null;
@@ -56,19 +71,89 @@ class McpHttpServer {
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, Accept, Mcp-Session-Id, Last-Event-ID, MCP-Protocol-Version'
     );
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
+  }
+
+  getRequestOrigin(req) {
+    if (this.oauthManager) return this.oauthManager.getOriginFromRequest(req, this.port || 8787);
+    const remoteIp = String((req.socket && req.socket.remoteAddress) || '');
+    const isProxyTrusted = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const rawProto = isProxyTrusted
+      ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+      : '';
+    const proto = rawProto === 'https' || rawProto === 'http'
+      ? rawProto
+      : (req.socket && req.socket.encrypted ? 'https' : 'http');
+    const rawHost = isProxyTrusted
+      ? String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim()
+      : String(req.headers['host'] || '').split(',')[0].trim();
+    const host = rawHost && /^[a-zA-Z0-9._:\-\[\]]+$/.test(rawHost) ? rawHost : `127.0.0.1:${this.port || 8787}`;
+    return `${proto}://${host}`;
+  }
+
+  isPublicExposureRequest(req, cfg) {
+    if (this.tunnelActive === true) return true;
+    const remoteIp = String((req.socket && req.socket.remoteAddress) || '');
+    const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    if (!isLoopback) return true;
+    if (req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['tailscale-user-login']) return true;
+    if (req.headers['x-forwarded-for']) return true;
+    return false;
+  }
+
+  authenticateRequest(req, cfg) {
+    // P0-05: Never allow unauthenticated access when exposed over a public tunnel / proxy
+    const requireAuthEffective = cfg.requireAuth !== false || this.isPublicExposureRequest(req, cfg);
+    if (!requireAuthEffective) {
+      return { ok: true, method: 'none', scope: 'mcp:tools mcp:read mcp:write' };
+    }
+    const auth = String(req.headers['authorization'] || '');
+    if (!auth.startsWith('Bearer ')) {
+      return { ok: false, reason: 'missing_bearer' };
+    }
+    const presented = auth.slice(7).trim();
+    if (!presented) {
+      return { ok: false, reason: 'empty_bearer' };
+    }
+
+    const mode = cfg.authMode || AUTH_MODES.HYBRID;
+    const expectedResource = `${this.getRequestOrigin(req)}/mcp`;
+
+    // 1. OAuth 2.1 access token validation
+    if (this.oauthManager && (mode === AUTH_MODES.HYBRID || mode === AUTH_MODES.OAUTH_ONLY)) {
+      if (presented.startsWith('sdro_at_')) {
+        const res = this.oauthManager.validateAccessToken(presented, expectedResource, null);
+        if (res.ok) {
+          return { ok: true, method: 'oauth2', clientId: res.clientId, scope: res.scope };
+        }
+        return { ok: false, reason: res.reason };
+      }
+    }
+
+    // 2. Static Bearer token validation (fail-closed constant-time)
+    if (mode === AUTH_MODES.HYBRID || mode === AUTH_MODES.STATIC_BEARER) {
+      const token = String(cfg.authToken || '');
+      if (!token) return { ok: false, reason: 'no_server_token' };
+      const aBuf = Buffer.from(presented, 'utf8');
+      const eBuf = Buffer.from(token, 'utf8');
+      if (aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf)) {
+        return { ok: true, method: 'static_bearer', scope: 'mcp:tools mcp:read mcp:write' };
+      }
+    }
+
+    return { ok: false, reason: 'invalid_token' };
   }
 
   isAuthorized(req, cfg) {
-    if (!cfg.requireAuth) return true;
-    const auth = String(req.headers['authorization'] || '');
-    const token = String(cfg.authToken || '');
-    if (!token) return false;
-    const expected = `Bearer ${token}`;
-    const aBuf = Buffer.from(auth, 'utf8');
-    const eBuf = Buffer.from(expected, 'utf8');
-    if (aBuf.length !== eBuf.length) return false;
-    return crypto.timingSafeEqual(aBuf, eBuf);
+    return this.authenticateRequest(req, cfg).ok;
+  }
+
+  hasScopeForTool(authCtx, toolName) {
+    if (!authCtx || authCtx.method !== 'oauth2') return true;
+    const scopes = String(authCtx.scope || '').split(/\s+/).filter(Boolean);
+    if (scopes.includes('mcp:tools')) return true;
+    if (WRITE_TOOLS.has(toolName)) return scopes.includes('mcp:write');
+    return scopes.includes('mcp:read') || scopes.includes('mcp:write');
   }
 
   trackSession(sessionId, protocolVersion = DEFAULT_PROTOCOL_VERSION) {
@@ -88,39 +173,61 @@ class McpHttpServer {
     return entry;
   }
 
-  readJsonBody(req) {
+  readRawBody(req, maxBytes = 20 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let rejected = false;
       req.on('data', (c) => {
+        if (rejected) return;
         total += c.length;
-        if (total > 20 * 1024 * 1024) {
-          reject(new Error('Payload too large'));
-          req.destroy();
+        if (total > maxBytes) {
+          rejected = true;
+          const err = new Error('Payload too large');
+          err.statusCode = 413;
+          req.resume(); // drain so HTTP 413 response can be flushed cleanly
+          reject(err);
           return;
         }
         chunks.push(c);
       });
       req.on('end', () => {
-        try {
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve(text ? JSON.parse(text) : {});
-        } catch (err) {
-          reject(err);
-        }
+        if (!rejected) resolve(Buffer.concat(chunks).toString('utf8'));
       });
-      req.on('error', reject);
+      req.on('error', (err) => {
+        if (!rejected) reject(err);
+      });
     });
   }
 
-  sendJson(req, res, status, obj, cfg, sessionId = null) {
+  async readJsonBody(req, maxBytes = 20 * 1024 * 1024) {
+    const text = await this.readRawBody(req, maxBytes);
+    return text ? JSON.parse(text) : {};
+  }
+
+  async readFormOrJsonBody(req) {
+    const text = await this.readRawBody(req);
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(text);
+      const obj = {};
+      for (const [k, v] of params.entries()) obj[k] = v;
+      return obj;
+    }
+    return text ? JSON.parse(text) : {};
+  }
+
+  sendJson(req, res, status, obj, cfg, sessionId = null, extraHeaders = {}) {
     this.setCors(req, res, cfg);
     if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(obj));
   }
 
-  async handleRpc(msg, cfg, sessionId) {
+  async handleRpc(msg, cfg, sessionId, authCtx = null) {
     const id = Object.prototype.hasOwnProperty.call(msg, 'id') ? msg.id : null;
     const method = msg.method || '';
     const params = msg.params || {};
@@ -158,7 +265,7 @@ class McpHttpServer {
           },
           serverInfo: {
             name: 'super-desktop-remote',
-            version: '1.4.1',
+            version: '1.6.0',
           },
         },
       };
@@ -185,6 +292,16 @@ class McpHttpServer {
     if (method === 'tools/call') {
       const name = params.name;
       const args = params.arguments || {};
+      if (!this.hasScopeForTool(authCtx, name)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message: `Insufficient OAuth scope for tool "${name}".`,
+          },
+        };
+      }
       const result = await executeTool(name, args, cfg, {
         historyStore: this.historyStore,
         mcpSessionId: sessionId || null,
@@ -206,6 +323,113 @@ class McpHttpServer {
     };
   }
 
+  async handleOAuthRoute(req, res, urlObj, liveCfg) {
+    if (!this.oauthManager) return false;
+    const pathname = urlObj.pathname;
+    const origin = this.getRequestOrigin(req);
+
+    // RFC 9728 Protected Resource Metadata
+    if (
+      req.method === 'GET' &&
+      (pathname === '/.well-known/oauth-protected-resource' ||
+        pathname === '/.well-known/oauth-protected-resource/mcp')
+    ) {
+      this.sendJson(req, res, 200, this.oauthManager.getProtectedResourceMetadata(origin), liveCfg);
+      return true;
+    }
+
+    // RFC 8414 Authorization Server Metadata
+    if (req.method === 'GET' && pathname === '/.well-known/oauth-authorization-server') {
+      this.sendJson(req, res, 200, this.oauthManager.getAuthorizationServerMetadata(origin), liveCfg);
+      return true;
+    }
+
+    // RFC 7591 Dynamic Client Registration (P0-11: dedicated 64 KB body limit)
+    if (req.method === 'POST' && pathname === '/oauth/register') {
+      try {
+        const body = await this.readJsonBody(req, 64 * 1024);
+        const out = this.oauthManager.registerClient(body);
+        eventBus.log('info', 'oauth', `DCR client registration -> HTTP ${out.status}`);
+        this.sendJson(req, res, out.status, out.body, liveCfg);
+      } catch (err) {
+        const status = err.statusCode === 413 ? 413 : 400;
+        this.sendJson(req, res, status, { error: status === 413 ? 'payload_too_large' : 'invalid_client_metadata', error_description: err.message }, liveCfg);
+      }
+      return true;
+    }
+
+    // OAuth 2.1 Authorization Endpoint (GET consent page / POST decision)
+    if (pathname === '/oauth/authorize') {
+      if (req.method === 'GET') {
+        const params = {};
+        for (const [k, v] of urlObj.searchParams.entries()) params[k] = v;
+        const page = this.oauthManager.renderConsentPage(params, origin);
+        res.writeHead(page.status, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
+        });
+        res.end(page.html);
+        return true;
+      }
+      if (req.method === 'POST') {
+        try {
+          const form = await this.readFormOrJsonBody(req);
+          const out = this.oauthManager.handleAuthorizeDecision(form, origin);
+          if (out.status === 302 && out.location) {
+            res.writeHead(302, { Location: out.location, 'Cache-Control': 'no-store' });
+            res.end();
+          } else if (out.html) {
+            res.writeHead(out.status || 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(out.html);
+          } else {
+            this.sendJson(req, res, out.status || 400, { error: out.error, error_description: out.desc }, liveCfg);
+          }
+        } catch (err) {
+          this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+        }
+        return true;
+      }
+    }
+
+    // OAuth 2.1 Token Endpoint
+    if (req.method === 'POST' && pathname === '/oauth/token') {
+      try {
+        const body = await this.readFormOrJsonBody(req);
+        const out = this.oauthManager.handleTokenRequest(body, req.headers['authorization'], origin);
+        this.sendJson(req, res, out.status, out.body, liveCfg, null, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+      } catch (err) {
+        this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+      }
+      return true;
+    }
+
+    // RFC 7009 Revocation Endpoint (P0-07: require client auth & ownership check)
+    if (req.method === 'POST' && pathname === '/oauth/revoke') {
+      try {
+        const body = await this.readFormOrJsonBody(req);
+        const authRes = this.oauthManager.authenticateClient(body, req.headers['authorization']);
+        if (!authRes.ok) {
+          this.sendJson(req, res, 401, { error: authRes.error, error_description: authRes.desc }, liveCfg);
+          return true;
+        }
+        if (body.token) {
+          const rev = this.oauthManager.revokeToken(body.token, authRes.client.clientId);
+          if (!rev.ok) {
+            this.sendJson(req, res, rev.status || 403, { error: rev.error, error_description: rev.desc }, liveCfg);
+            return true;
+          }
+        }
+        this.sendJson(req, res, 200, { ok: true }, liveCfg);
+      } catch (err) {
+        this.sendJson(req, res, 400, { error: 'invalid_request', error_description: err.message }, liveCfg);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   start() {
     if (this.running) return Promise.resolve(this.getStatus());
     const cfg = this.configStore.get();
@@ -215,6 +439,14 @@ class McpHttpServer {
     return new Promise((resolve, reject) => {
       this.server = http.createServer(async (req, res) => {
         const liveCfg = this.configStore.get();
+        // P0-01: Reject invalid/malformed Origin header with HTTP 403 BEFORE routing (DNS rebinding protection)
+        const originHeader = req.headers['origin'];
+        if (originHeader && !this.isOriginAllowed(originHeader, liveCfg)) {
+          eventBus.log('warn', 'security', `Rejected request with disallowed Origin: ${String(originHeader).slice(0, 120)}`);
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Forbidden: invalid or untrusted Origin header.' }));
+          return;
+        }
         this.setCors(req, res, liveCfg);
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
@@ -225,14 +457,20 @@ class McpHttpServer {
         const urlObj = new URL(req.url, `http://${this.host}:${this.port}`);
         const pathname = urlObj.pathname;
 
-        // Public minimal /health — never expose internal activeRunId or tool counts unauthenticated
+        // Public minimal /health — never expose internal activeRunId, tokens, or tool counts unauthenticated
         if (pathname === '/health') {
           this.sendJson(req, res, 200, {
             ok: true,
             name: 'Super-Desktop-Remote',
-            version: '1.4.1',
+            version: '1.6.0',
             transport: 'streamable-http-json',
+            oauthSupported: Boolean(this.oauthManager),
           }, liveCfg);
+          return;
+        }
+
+        // OAuth 2.1 Discovery, DCR, Authorize, Token, Revoke endpoints
+        if (await this.handleOAuthRoute(req, res, urlObj, liveCfg)) {
           return;
         }
 
@@ -241,9 +479,22 @@ class McpHttpServer {
           return;
         }
 
-        if (!this.isAuthorized(req, liveCfg)) {
-          eventBus.log('warn', 'auth', `Unauthorized ${req.method} /mcp from ${req.socket.remoteAddress}`);
-          this.sendJson(req, res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <token>.' }, liveCfg);
+        const authCtx = this.authenticateRequest(req, liveCfg);
+        if (!authCtx.ok) {
+          eventBus.log('warn', 'auth', `Unauthorized ${req.method} /mcp (${authCtx.reason}) from ${req.socket.remoteAddress}`);
+          const origin = this.getRequestOrigin(req);
+          const wwwAuth = this.oauthManager
+            ? `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+            : 'Bearer realm="super-desktop-remote"';
+          this.sendJson(
+            req,
+            res,
+            401,
+            { error: 'Unauthorized. Provide a valid OAuth 2.1 or Bearer token in the Authorization header.' },
+            liveCfg,
+            null,
+            { 'WWW-Authenticate': wwwAuth }
+          );
           return;
         }
 
@@ -262,94 +513,91 @@ class McpHttpServer {
         }
 
         if (req.method === 'GET') {
-          if (incomingSessionId && !this.sessions.has(incomingSessionId)) {
-            this.sendJson(req, res, 404, { error: 'Session not found or expired.' }, liveCfg);
-            return;
-          }
-          const sessionId = incomingSessionId || crypto.randomUUID();
-          this.trackSession(sessionId);
-          res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-            'Mcp-Session-Id': sessionId,
-          });
-          res.write(': connected\n\n');
-          const hb = setInterval(() => {
-            if (!res.writableEnded) res.write(': ping\n\n');
-          }, 20000);
-          req.on('close', () => clearInterval(hb));
+          this.sendJson(
+            req,
+            res,
+            405,
+            {
+              error: 'Method Not Allowed. Streamable HTTP JSON POST mode is active on /mcp.',
+            },
+            liveCfg
+          );
           return;
         }
 
-        if (req.method === 'POST') {
-          try {
-            const body = await this.readJsonBody(req);
-            const isInitCall = !Array.isArray(body) && body && body.method === 'initialize';
+        if (req.method !== 'POST') {
+          this.sendJson(req, res, 405, { error: 'Method Not Allowed' }, liveCfg);
+          return;
+        }
 
-            if (incomingSessionId && !isInitCall && !this.sessions.has(incomingSessionId)) {
-              this.sendJson(
-                req,
-                res,
-                404,
-                {
-                  jsonrpc: '2.0',
-                  id: body && Object.prototype.hasOwnProperty.call(body, 'id') ? body.id : null,
-                  error: { code: -32001, message: 'Session not found or expired. Re-initialize.' },
-                },
-                liveCfg
-              );
-              return;
-            }
+        try {
+          const payload = await this.readJsonBody(req);
+          const isBatch = Array.isArray(payload);
+          const messages = isBatch ? payload : [payload];
 
-            const sessionId = incomingSessionId || crypto.randomUUID();
-            this.trackSession(sessionId);
-
-            if (Array.isArray(body)) {
-              const out = [];
-              for (const m of body) {
-                const r = await this.handleRpc(m, liveCfg, sessionId);
-                if (r) out.push(r);
-              }
-              this.sendJson(req, res, 200, out, liveCfg, sessionId);
-              return;
-            }
-            const reply = await this.handleRpc(body, liveCfg, sessionId);
-            if (reply === null) {
-              res.writeHead(202, { 'Mcp-Session-Id': sessionId });
-              res.end();
-              return;
-            }
-            this.sendJson(req, res, 200, reply, liveCfg, sessionId);
-          } catch (err) {
-            eventBus.log('error', 'mcp', `Request error: ${err.message}`);
+          const isInitRequest = messages.some((m) => m && m.method === 'initialize');
+          let sessionId = incomingSessionId;
+          if (!isInitRequest && incomingSessionId && !this.sessions.has(incomingSessionId)) {
             this.sendJson(
               req,
               res,
-              400,
+              404,
               {
                 jsonrpc: '2.0',
                 id: null,
-                error: { code: -32700, message: err.message },
+                error: { code: -32001, message: 'Unknown or expired Mcp-Session-Id. Please re-initialize.' },
               },
               liveCfg
             );
+            return;
           }
-          return;
-        }
+          if (!sessionId && isInitRequest) {
+            sessionId = crypto.randomUUID();
+          }
 
-        this.sendJson(req, res, 405, { error: 'Method not allowed' }, liveCfg);
+          const responses = [];
+          for (const msg of messages) {
+            if (!msg || typeof msg !== 'object') continue;
+            const out = await this.handleRpc(msg, liveCfg, sessionId, authCtx);
+            if (out !== null) responses.push(out);
+          }
+
+          if (responses.length === 0) {
+            this.setCors(req, res, liveCfg);
+            if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+
+          this.sendJson(req, res, 200, isBatch ? responses : responses[0], liveCfg, sessionId);
+        } catch (err) {
+          eventBus.log('error', 'mcp', `Request error: ${err.message}`);
+          this.sendJson(
+            req,
+            res,
+            400,
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: `Parse error: ${err.message}` },
+            },
+            liveCfg
+          );
+        }
       });
 
       this.server.on('error', (err) => {
         this.running = false;
-        eventBus.log('error', 'server', `HTTP server error: ${err.message}`);
+        eventBus.log('error', 'server', `MCP server error: ${err.message}`);
         reject(err);
       });
 
       this.server.listen(this.port, this.host, () => {
         this.running = true;
-        eventBus.log('info', 'server', `MCP server listening at http://${this.host}:${this.port}/mcp`);
+        const addr = this.server.address();
+        if (addr && typeof addr === 'object') this.port = addr.port;
+        eventBus.log('info', 'server', `MCP Streamable HTTP + OAuth 2.1 server listening on http://${this.host}:${this.port}/mcp`);
         eventBus.emit('server_status', this.getStatus());
         resolve(this.getStatus());
       });
@@ -357,16 +605,13 @@ class McpHttpServer {
   }
 
   stop() {
-    if (!this.server || !this.running) {
-      this.running = false;
-      eventBus.emit('server_status', this.getStatus());
-      return Promise.resolve(this.getStatus());
-    }
+    if (!this.server || !this.running) return Promise.resolve(this.getStatus());
     return new Promise((resolve) => {
       this.server.close(() => {
         this.running = false;
         this.server = null;
-        eventBus.log('info', 'server', 'MCP server stopped.');
+        this.sessions.clear();
+        eventBus.log('info', 'server', 'MCP server stopped');
         eventBus.emit('server_status', this.getStatus());
         resolve(this.getStatus());
       });

@@ -3,151 +3,218 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Super-Desktop-Remote v1.4.1</title>
+  <title>Super-Desktop-Remote v1.6.0</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- MANDATORY THREE-MODE ONBOARDING WIZARD (NO PRESELECTION, NO SKIP, STRICT READY VALIDATION) -->
+  <!-- v1.6.0 FOUR-STAGE CONSUMER ONBOARDING WIZARD (INSTALL -> CONNECT -> VERIFY -> READY) -->
   <div id="setup-wizard" class="wizard-overlay hidden">
     <div class="wizard-card">
       <div class="wizard-header">
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:40px;height:40px;border-radius:10px;flex-shrink:0;" />
         <div>
-          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.4.1</span></h2>
-          <p id="wiz-header-sub" class="subtitle">Choose one remote tunnel mode to configure and validate your MCP endpoint.</p>
+          <h2>Super-Desktop-Remote Setup <span class="ver-badge">v1.6.0</span></h2>
+          <p id="wiz-header-sub" class="subtitle">Install → Connect → Verify → Ready</p>
         </div>
       </div>
 
-      <!-- SCREEN 1: MANDATORY THREE-MODE SELECTION (EXACTLY 3 OPTIONS, NONE PRESELECTED, NO SKIP) -->
-      <div id="wiz-screen-select" class="wizard-body">
-        <h4>Select Your Remote HTTPS Tunnel Mode</h4>
-        <p class="subtitle" style="margin-top:4px;">Select a tunnel mode below to enable <b>Continue</b>. You can independently manage or switch between all three modes later in the Dashboard.</p>
+      <div class="wiz-stepper" aria-label="Onboarding progress">
+        <div id="wiz-step-1" class="wiz-step-pill active">1. Welcome</div>
+        <div id="wiz-step-2" class="wiz-step-pill">2. System Check</div>
+        <div id="wiz-step-3" class="wiz-step-pill">3. Tunnel Choice</div>
+        <div id="wiz-step-4" class="wiz-step-pill">4. Connect &amp; Verify</div>
+      </div>
 
-        <div class="mode-select-grid" role="radiogroup" aria-label="Remote Tunnel Mode">
+      <!-- STAGE 1: WELCOME -->
+      <div id="wiz-screen-welcome" class="wizard-body">
+        <div class="welcome-hero">
+          <h3>Connect Your Windows PC to Cloud AI Assistants Safely</h3>
+          <p class="subtitle">This guided setup prepares your computer, verifies compatibility, configures a permanent HTTPS connection, and tests everything before marking your system Ready. Typical setup takes <b>7–8 minutes</b> with normal internet and account sign-in.</p>
+        </div>
+
+        <div class="welcome-steps">
+          <div class="welcome-step-box">
+            <div class="welcome-step-num">Step 1 · Check</div>
+            <div class="toggle-title">System Check</div>
+            <div class="subtitle">Verify Windows 10/11, network, storage, and security defaults.</div>
+          </div>
+          <div class="welcome-step-box">
+            <div class="welcome-step-num">Step 2 · Choose</div>
+            <div class="toggle-title">Persistent Tunnel</div>
+            <div class="subtitle">Pick Tailscale Funnel (Recommended) or Cloudflare Named Tunnel.</div>
+          </div>
+          <div class="welcome-step-box">
+            <div class="welcome-step-num">Step 3 · Connect</div>
+            <div class="toggle-title">Guided Setup</div>
+            <div class="subtitle">Install components and sign in via your browser — no terminal needed.</div>
+          </div>
+          <div class="welcome-step-box">
+            <div class="welcome-step-num">Step 4 · Verify</div>
+            <div class="toggle-title">Real Verification</div>
+            <div class="subtitle">Live HTTPS &amp; MCP checks confirm your endpoint before going live.</div>
+          </div>
+        </div>
+
+        <div class="wizard-footer" style="margin:18px -24px -22px;">
+          <button id="wiz-btn-cancel-welcome" class="btn secondary">Cancel Setup</button>
+          <button id="wiz-btn-get-started" class="btn primary">Get Started</button>
+        </div>
+      </div>
+
+      <!-- STAGE 2: SYSTEM COMPATIBILITY CHECK -->
+      <div id="wiz-screen-compat" class="wizard-body hidden">
+        <div class="card-head">
+          <div>
+            <h4>System Compatibility Check</h4>
+            <p class="subtitle">Real runtime checks verify your OS, local storage, network, credentials, and installed providers.</p>
+          </div>
+          <div class="row-gap">
+            <span id="wiz-compat-pill" class="pill missing">Checking...</span>
+            <button id="wiz-btn-recheck-compat" class="btn secondary sm">Recheck</button>
+          </div>
+        </div>
+
+        <div id="wiz-compat-list" class="compat-list">
+          <div class="subtitle">Running compatibility checks...</div>
+        </div>
+
+        <div class="uac-notice">
+          <b>Windows Administrator Notice (UAC):</b> If you choose to install Tailscale in the next step, Windows may display a User Account Control (UAC) prompt asking permission to install the official Tailscale network service. Super-Desktop-Remote will wait for completion and verify the installation afterwards.
+        </div>
+
+        <div class="wizard-footer" style="margin:18px -24px -22px;">
+          <div class="row-gap">
+            <button id="wiz-btn-back-welcome" class="btn secondary">Back</button>
+            <button id="wiz-btn-cancel-compat" class="btn danger sm">Cancel Setup</button>
+          </div>
+          <button id="wiz-btn-compat-continue" class="btn primary" disabled>Continue to Tunnel Choice</button>
+        </div>
+      </div>
+
+      <!-- STAGE 3: TWO-OPTION PERSISTENT TUNNEL SELECTION (ZERO PRESELECTION, NO QUICK TUNNEL) -->
+      <div id="wiz-screen-select" class="wizard-body hidden">
+        <h4>Choose Your Persistent HTTPS Tunnel</h4>
+        <p class="subtitle" style="margin-top:4px;">Select one permanent tunnel provider below to enable <b>Continue</b>. Permanent URLs stay the same across restarts so your ChatGPT, Gemini, and Claude connectors do not break.</p>
+
+        <div class="two-col-grid" role="radiogroup" aria-label="Persistent Remote Tunnel Mode">
           <button type="button" id="wiz-opt-tailscale" class="provider-card" data-wiz-mode="tailscale" aria-checked="false">
             <div class="provider-top">
               <span class="provider-title">Tailscale Funnel</span>
-              <span class="pill online">Permanent HTTPS</span>
+              <span class="pill online">Recommended · Permanent</span>
             </div>
-            <p class="provider-desc">Permanent <code>https://&lt;pc&gt;.&lt;tailnet&gt;.ts.net/mcp</code> endpoint. Detects/installs Tailscale, signs in, verifies Tailnet connection, activates Funnel, and validates MCP.</p>
+            <p class="provider-desc">Best for most users. Gives your PC a permanent <code>https://&lt;pc&gt;.&lt;tailnet&gt;.ts.net/mcp</code> address with no custom domain required.</p>
             <div class="provider-meta">
               <span>Requirements: <b>Free Tailscale account</b></span>
-              <span>URL: <b>Permanent</b></span>
+              <span>URL: <b>Permanent HTTPS</b></span>
             </div>
           </button>
 
           <button type="button" id="wiz-opt-cloudflare_named" class="provider-card" data-wiz-mode="cloudflare_named" aria-checked="false">
             <div class="provider-top">
               <span class="provider-title">Cloudflare Named Tunnel</span>
-              <span class="pill online">Permanent HTTPS</span>
+              <span class="pill offline">Fallback · Permanent</span>
             </div>
-            <p class="provider-desc">Permanent <code>https://&lt;your-host&gt;/mcp</code> endpoint on your own Cloudflare domain. Installs <code>cloudflared</code>, authenticates Cloudflare, routes DNS, activates, and validates MCP.</p>
+            <p class="provider-desc">Best if you already own a domain managed by Cloudflare. Creates a permanent <code>https://&lt;your-host&gt;/mcp</code> address on your own domain.</p>
             <div class="provider-meta">
               <span>Requirements: <b>Cloudflare account + domain</b></span>
-              <span>URL: <b>Permanent</b></span>
-            </div>
-          </button>
-
-          <button type="button" id="wiz-opt-cloudflare_quick" class="provider-card" data-wiz-mode="cloudflare_quick" aria-checked="false">
-            <div class="provider-top">
-              <span class="provider-title">Cloudflare Quick Tunnel</span>
-              <span class="pill missing">Temporary HTTPS</span>
-            </div>
-            <p class="provider-desc">Temporary <code>*.trycloudflare.com/mcp</code> URL with <b>no account login required</b>. Downloads <code>cloudflared</code>, starts Quick Tunnel, captures URL, and validates MCP (JSON-only).</p>
-            <div class="provider-meta">
-              <span>Requirements: <b>No account required</b></span>
-              <span>URL: <b>Temporary</b></span>
+              <span>URL: <b>Permanent HTTPS</b></span>
             </div>
           </button>
         </div>
 
         <div class="wizard-footer" style="margin:18px -24px -22px;">
-          <button id="wiz-btn-cancel-select" class="btn secondary">Cancel Setup</button>
+          <div class="row-gap">
+            <button id="wiz-btn-back-compat" class="btn secondary">Back</button>
+            <button id="wiz-btn-cancel-select" class="btn danger sm">Cancel Setup</button>
+          </div>
           <button id="wiz-btn-continue" class="btn primary" disabled>Continue</button>
         </div>
       </div>
 
-      <!-- SCREEN 2: INDEPENDENT MODE CONFIGURATION & VALIDATION -->
+      <!-- STAGE 4: GUIDED SETUP, ACCOUNT CONNECTION & INTELLIGENT VERIFICATION -->
       <div id="wiz-screen-flow" class="hidden">
         <div class="wizard-body">
-          <!-- Shared Live State Machine Banner (GREEN ONLY WHEN STATE === READY) -->
           <div id="wiz-state-box" class="wizard-check-box warn">
             <div id="wiz-state-icon" class="check-circle">!</div>
             <div style="flex:1;">
               <div class="card-head" style="margin-bottom:4px;">
                 <h4 id="wiz-state-title">Checking tunnel state...</h4>
-                <span id="wiz-state-pill" class="pill missing">CHECKING</span>
+                <span id="wiz-state-pill" class="pill missing">Checking...</span>
               </div>
-              <p id="wiz-state-desc" class="subtitle">Tunnel must complete installation, connection/activation, and MCP validation before reporting READY.</p>
+              <p id="wiz-state-desc" class="subtitle">Setup completes only after installation, account authentication, tunnel activation, and live MCP verification succeed.</p>
             </div>
           </div>
 
-          <!-- PATH A: TAILSCALE FUNNEL -->
+          <!-- TAILSCALE FUNNEL FLOW -->
           <div id="wiz-flow-tailscale" class="hidden" style="margin-top:14px;">
             <div class="cf-steps">
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>1. Install Tailscale Binary</h4>
+                  <h4>1. Install Tailscale (Windows UAC Prompt Expected)</h4>
                   <div class="row-gap">
-                    <span id="wiz-ts-bin-pill" class="pill missing">NOT INSTALLED</span>
+                    <span id="wiz-ts-bin-pill" class="pill missing">Not Installed</span>
                     <button id="wiz-btn-install-ts" class="btn primary sm">Install Tailscale</button>
                   </div>
                 </div>
-                <div id="wiz-ts-bin-desc" class="subtitle">Installing the binary alone does not authenticate or connect your PC.</div>
+                <div id="wiz-ts-bin-desc" class="subtitle">Installing Tailscale prepares the network client; sign-in is verified separately in Step 2.</div>
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>2. Authenticate &amp; Connect Windows Device to Tailnet</h4>
+                  <h4>2. Sign In &amp; Connect This PC to Tailnet</h4>
                   <div class="row-gap">
-                    <span id="wiz-ts-conn-pill" class="pill missing">AUTH REQUIRED</span>
+                    <span id="wiz-ts-conn-pill" class="pill missing">Login Required</span>
                     <button id="wiz-btn-login-ts" class="btn secondary sm">Sign In &amp; Connect</button>
                   </div>
                 </div>
-                <div id="wiz-ts-conn-desc" class="subtitle">Sign in to your Tailscale account and verify this PC is connected to your Tailnet.</div>
+                <div id="wiz-ts-conn-desc" class="subtitle">Opens your browser to sign in to Tailscale and links this Windows PC.</div>
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>3. Activate Funnel &amp; Validate MCP Endpoint</h4>
+                  <h4>3. Activate Permanent HTTPS &amp; Verify MCP</h4>
                   <div class="row-gap">
-                    <button id="wiz-btn-activate-ts" class="btn primary sm">Activate &amp; Validate Funnel</button>
+                    <button id="wiz-btn-activate-ts" class="btn primary sm">Activate &amp; Verify Funnel</button>
                     <button id="wiz-btn-recheck-ts" class="btn secondary sm">Recheck Status</button>
                   </div>
                 </div>
                 <div class="copy-row" style="margin-top:6px;">
-                  <input id="wiz-ts-url" type="text" readonly placeholder="Validated permanent https://<pc>.<tailnet>.ts.net/mcp will appear here..." />
+                  <input id="wiz-ts-url" type="text" readonly placeholder="Verified permanent https://<pc>.<tailnet>.ts.net/mcp will appear here..." />
                   <button class="btn secondary sm" data-copy-from="wiz-ts-url">Copy URL</button>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- PATH B: CLOUDFLARE NAMED TUNNEL -->
+          <!-- CLOUDFLARE NAMED TUNNEL FLOW -->
           <div id="wiz-flow-cloudflare_named" class="hidden" style="margin-top:14px;">
             <div class="cf-steps">
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>1. Install cloudflared Binary (SHA-256 Verified)</h4>
+                  <h4>1. Install cloudflared (SHA-256 Verified)</h4>
                   <div class="row-gap">
-                    <span id="wiz-cfn-bin-pill" class="pill missing">NOT INSTALLED</span>
+                    <span id="wiz-cfn-bin-pill" class="pill missing">Not Installed</span>
                     <button id="wiz-btn-install-cfn" class="btn primary sm">Install cloudflared</button>
                   </div>
                 </div>
-                <div id="wiz-cfn-bin-desc" class="subtitle">Binary installation does not authenticate your Cloudflare account.</div>
+                <div id="wiz-cfn-bin-desc" class="subtitle">Downloads the official SHA-256 verified binary.</div>
+                <div id="wiz-cf-progress-wrap" class="progress-wrap hidden">
+                  <div class="progress-bar"><div id="wiz-cf-progress-fill" class="progress-fill"></div></div>
+                  <div id="wiz-cf-progress-text" class="subtitle">Preparing download...</div>
+                </div>
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>2. Authenticate Cloudflare Account</h4>
+                  <h4>2. Sign In to Cloudflare</h4>
                   <div class="row-gap">
-                    <span id="wiz-cfn-auth-pill" class="pill missing">AUTH REQUIRED</span>
+                    <span id="wiz-cfn-auth-pill" class="pill missing">Login Required</span>
                     <button id="wiz-btn-login-cfn" class="btn secondary sm">Cloudflare Login</button>
                   </div>
                 </div>
-                <div id="wiz-cfn-auth-desc" class="subtitle">Runs <code>cloudflared tunnel login</code> to authorize your Cloudflare zone.</div>
+                <div id="wiz-cfn-auth-desc" class="subtitle">Authorizes your Cloudflare zone in your browser.</div>
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>3. Configure Named Tunnel &amp; Hostname (DNS Route)</h4>
-                  <button id="wiz-btn-config-cfn" class="btn secondary sm">Configure &amp; Route DNS</button>
+                  <h4>3. Configure Tunnel Name &amp; Hostname</h4>
+                  <button id="wiz-btn-config-cfn" class="btn secondary sm">Save &amp; Route DNS</button>
                 </div>
                 <div class="named-form-grid">
                   <input id="wiz-cfn-name" type="text" placeholder="Tunnel name (e.g. super-desktop-remote)" />
@@ -156,51 +223,21 @@
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>4. Activate Named Tunnel &amp; Validate MCP Endpoint</h4>
+                  <h4>4. Activate Named Tunnel &amp; Verify MCP</h4>
                   <div class="row-gap">
-                    <button id="wiz-btn-activate-cfn" class="btn primary sm">Activate &amp; Validate</button>
+                    <button id="wiz-btn-activate-cfn" class="btn primary sm">Activate &amp; Verify</button>
                     <button id="wiz-btn-recheck-cfn" class="btn secondary sm">Recheck Status</button>
                   </div>
                 </div>
                 <div class="copy-row" style="margin-top:6px;">
-                  <input id="wiz-cfn-url" type="text" readonly placeholder="Validated permanent https://<hostname>/mcp will appear here..." />
+                  <input id="wiz-cfn-url" type="text" readonly placeholder="Verified permanent https://<hostname>/mcp will appear here..." />
                   <button class="btn secondary sm" data-copy-from="wiz-cfn-url">Copy URL</button>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- PATH C: CLOUDFLARE QUICK TUNNEL (ZERO LOGIN) -->
-          <div id="wiz-flow-cloudflare_quick" class="hidden" style="margin-top:14px;">
-            <div class="cf-steps">
-              <div class="cf-step-box">
-                <div class="card-head">
-                  <h4>1. Download cloudflared (No Cloudflare Login Required)</h4>
-                  <div class="row-gap">
-                    <span id="wiz-cfq-bin-pill" class="pill missing">NOT INSTALLED</span>
-                    <button id="wiz-btn-install-cfq" class="btn primary sm">Download cloudflared</button>
-                  </div>
-                </div>
-                <div id="wiz-cfq-bin-desc" class="subtitle">Official SHA-256 verified binary. No Cloudflare account authentication is needed for Quick Tunnel.</div>
-              </div>
-              <div class="cf-step-box">
-                <div class="card-head">
-                  <h4>2. Start Quick Tunnel &amp; Validate Temporary MCP URL</h4>
-                  <div class="row-gap">
-                    <button id="wiz-btn-start-cfq" class="btn primary sm">Start &amp; Validate Quick Tunnel</button>
-                    <button id="wiz-btn-recheck-cfq" class="btn secondary sm">Re-validate</button>
-                  </div>
-                </div>
-                <div id="wiz-cfq-session" class="subtitle" style="margin-bottom:6px;">Temporary URL expires when tunnel stops or app restarts.</div>
-                <div class="copy-row">
-                  <input id="wiz-cfq-url" type="text" readonly placeholder="Validated temporary https://<slug>.trycloudflare.com/mcp will appear here..." />
-                  <button class="btn secondary sm" data-copy-from="wiz-cfq-url">Copy URL</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Validation & Failure Details -->
+          <!-- Real Verification Chips -->
           <div class="validation-row" style="margin-top:12px;">
             <span class="val-chip" id="wiz-val-health">/health: —</span>
             <span class="val-chip" id="wiz-val-init">initialize: —</span>
@@ -211,10 +248,11 @@
 
         <div class="wizard-footer">
           <div class="row-gap">
-            <button id="wiz-btn-back-select" class="btn secondary">Change Mode</button>
+            <button id="wiz-btn-back-select" class="btn secondary">Change Provider</button>
             <button id="wiz-btn-cancel-flow" class="btn danger sm">Cancel Setup</button>
           </div>
           <div class="row-gap">
+            <button id="wiz-btn-retry-val" class="btn secondary hidden">Retry Verification</button>
             <button id="wiz-btn-retry" class="btn secondary hidden">Retry</button>
             <button id="wiz-btn-finish" class="btn primary" disabled>Finish &amp; Open Dashboard</button>
           </div>
@@ -223,23 +261,27 @@
     </div>
   </div>
 
+  <!-- 9-SECTION CONSUMER DESKTOP SHELL -->
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:38px;height:38px;border-radius:10px;flex-shrink:0;" />
         <div>
           <div class="brand-title">Super-Desktop-Remote</div>
-          <div class="brand-sub">Persistent MCP · v1.4.1</div>
+          <div class="brand-sub">Persistent MCP · v1.6.0</div>
         </div>
       </div>
 
-      <nav class="nav">
-        <button class="nav-btn active" data-tab="dashboard">Dashboard &amp; Connect</button>
-        <button class="nav-btn" data-tab="inspector">Live Tool Calls <span id="nav-call-count" class="badge">0</span></button>
-        <button class="nav-btn" data-tab="history">History &amp; Recovery <span id="nav-int-count" class="badge">0</span></button>
-        <button class="nav-btn" data-tab="permissions">Permissions &amp; Sandbox</button>
-        <button class="nav-btn" data-tab="logs">Live Logs</button>
-        <button class="nav-btn" data-tab="setup">System &amp; Setup</button>
+      <nav class="nav" aria-label="Main navigation">
+        <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+        <button class="nav-btn" data-tab="setup">Setup / Onboarding</button>
+        <button class="nav-btn" data-tab="connections">Connections</button>
+        <button class="nav-btn" data-tab="tunnel">Tunnel Management</button>
+        <button class="nav-btn" data-tab="mcp">MCP Server <span id="nav-call-count" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="history">Activity / Tool History <span id="nav-int-count" class="badge">0</span></button>
+        <button class="nav-btn" data-tab="learning">Learning Center</button>
+        <button class="nav-btn" data-tab="permissions">Settings</button>
+        <button class="nav-btn" data-tab="about">About / Updates</button>
       </nav>
 
       <div class="sidebar-footer">
@@ -257,17 +299,17 @@
     <main class="main">
       <header class="topbar">
         <div>
-          <h1 id="page-title">Dashboard &amp; Connect</h1>
-          <p class="subtitle">Zero-quota self-hosted MCP server · Tailscale Funnel, Cloudflare Named Tunnel &amp; Cloudflare Quick Tunnel</p>
+          <h1 id="page-title">Dashboard</h1>
+          <p class="subtitle">Consumer-grade self-hosted MCP gateway · Persistent Tailscale Funnel &amp; Cloudflare Named Tunnel</p>
         </div>
         <div class="topbar-actions">
-          <button id="btn-open-wizard" class="btn secondary">Setup Wizard</button>
+          <button id="btn-open-wizard" class="btn secondary">Guided Setup</button>
           <button id="btn-test-shot" class="btn secondary">Test Screenshot</button>
           <button id="btn-toggle-server" class="btn primary">Start Server</button>
         </div>
       </header>
 
-      <!-- TAB: DASHBOARD -->
+      <!-- 1. TAB: DASHBOARD -->
       <section id="tab-dashboard" class="tab active">
         <div class="kpi-grid">
           <div class="card kpi">
@@ -288,38 +330,251 @@
           </div>
         </div>
 
-        <!-- NEW MCP CONNECTOR REQUIRED ALERT BANNER -->
-        <div id="cf-new-url-banner" class="alert-banner hidden">
+        <!-- QUICK TUNNEL MIGRATION NOTICE (v1.5 -> v1.6 SAFE MIGRATION) -->
+        <div id="quick-tunnel-migration-banner" class="alert-banner hidden">
           <div class="alert-head">
             <div>
-              <strong>⚠ New MCP Connector Required</strong>
-              <p class="subtitle">Cloudflare generated a new temporary URL that differs from your previous session. Old connector URLs are no longer active.</p>
+              <strong>Notice: Temporary Quick Tunnel Retired in v1.6.0</strong>
+              <p class="subtitle">Your previous session used a temporary tunnel. Super-Desktop-Remote v1.6.0 uses permanent tunnels only (Tailscale Funnel or Cloudflare Named Tunnel) so your AI connectors stay reliable. All credentials, permissions, and SQLite history were preserved.</p>
             </div>
-            <button id="btn-dismiss-banner" class="btn secondary sm">I Have Updated My Connector</button>
-          </div>
-          <div class="alert-actions">
-            <button id="btn-banner-copy" class="btn primary sm">Copy New MCP URL</button>
-            <button id="btn-banner-chatgpt" class="btn secondary sm">ChatGPT Setup Guide</button>
-            <button id="btn-banner-gemini" class="btn secondary sm">Gemini Setup Guide</button>
-            <button id="btn-banner-test" class="btn secondary sm">Test MCP Connection</button>
+            <div class="row-gap">
+              <button id="btn-migration-setup" class="btn primary sm">Set Up Permanent Tunnel</button>
+              <button id="btn-migration-dismiss" class="btn secondary sm">Dismiss</button>
+            </div>
           </div>
         </div>
 
-        <!-- THREE-MODE PROVIDER SELECTION CARDS -->
+        <!-- LEGACY TOKEN EXPOSURE WARNING BANNER -->
+        <div id="legacy-token-banner" class="alert-banner hidden">
+          <div class="alert-head">
+            <div>
+              <strong>Security Notice: Rotate Legacy Bearer Token</strong>
+              <p class="subtitle">Earlier versions displayed your static Bearer Token in plaintext. Existing clients keep working — click <b>Rotate Token Now</b> when ready to invalidate the old credential.</p>
+            </div>
+            <div class="row-gap">
+              <button id="btn-legacy-rotate" class="btn danger sm">Rotate Token Now</button>
+              <button id="btn-legacy-dismiss" class="btn secondary sm">Dismiss Notice</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- INTELLIGENT VERIFICATION READINESS MATRIX -->
         <div class="card">
           <div class="card-head">
-            <h3>Remote Connection Provider (3 Independent Modes)</h3>
+            <div>
+              <h3>System Readiness Overview</h3>
+              <p class="subtitle">Every indicator reflects live runtime verification — external AI sign-in is tracked separately from local readiness.</p>
+            </div>
+            <span id="dash-readiness-pill" class="pill offline">Verification Pending</span>
+          </div>
+          <div class="readiness-grid">
+            <div class="readiness-tile">
+              <span class="r-label">System Check</span>
+              <span id="r-stage-prereqs" class="pill offline">Not started</span>
+            </div>
+            <div class="readiness-tile">
+              <span class="r-label">Local MCP Server</span>
+              <span id="r-stage-server" class="pill offline">Not started</span>
+            </div>
+            <div class="readiness-tile">
+              <span class="r-label">Persistent Tunnel</span>
+              <span id="r-stage-tunnel" class="pill offline">Not started</span>
+            </div>
+            <div class="readiness-tile">
+              <span class="r-label">OAuth 2.1 Security</span>
+              <span id="r-stage-oauth" class="pill offline">Not started</span>
+            </div>
+            <div class="readiness-tile">
+              <span class="r-label">AI Client Handshake</span>
+              <span id="r-stage-client" class="pill missing">Requires user action</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- QUICK ENDPOINT & ACTIONS SUMMARY -->
+        <div class="card">
+          <div class="card-head">
+            <h3>Active Persistent Endpoint &amp; Quick Actions</h3>
             <span id="active-provider-pill" class="pill offline">No Active Tunnel</span>
           </div>
-          <div class="provider-grid">
+          <label class="field-label">Permanent HTTPS MCP Endpoint</label>
+          <div class="copy-row">
+            <input id="dash-active-endpoint" type="text" readonly placeholder="Activate Tailscale Funnel or Cloudflare Named Tunnel in Tunnel Management..." />
+            <button class="btn primary sm" data-copy-from="dash-active-endpoint">Copy URL</button>
+          </div>
+          <div class="row-gap" style="margin-top:12px;">
+            <button type="button" class="btn primary sm" data-jump-tab="connections">Connect ChatGPT / Gemini / Claude</button>
+            <button type="button" class="btn secondary sm" data-jump-tab="tunnel">Manage Persistent Tunnel</button>
+            <button type="button" class="btn secondary sm" data-jump-tab="learning">Open Learning Center</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. TAB: SETUP / ONBOARDING -->
+      <section id="tab-setup" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Guided Setup &amp; System Compatibility</h3>
+              <p class="subtitle">Re-run the 4-stage onboarding wizard or verify Windows, network, storage, and tunnel provider readiness.</p>
+            </div>
+            <div class="row-gap">
+              <button id="btn-run-compat-tab" class="btn secondary sm">Run Compatibility Check</button>
+              <button id="btn-reopen-wizard" class="btn primary sm">Open Guided Setup Wizard</button>
+            </div>
+          </div>
+          <div id="tab-compat-list" class="compat-list">
+            <div class="subtitle">Click "Run Compatibility Check" to verify your system.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Bundled Engine &amp; Tunnel Provider Status</h3>
+            <button id="btn-recheck-prereqs" class="btn secondary sm">Refresh Status</button>
+          </div>
+          <div id="prereqs-list" class="prereqs-list"></div>
+        </div>
+      </section>
+
+      <!-- 3. TAB: CONNECTIONS (CHATGPT / GEMINI / CLAUDE + OAUTH 2.1 + BEARER) -->
+      <section id="tab-connections" class="tab">
+        <div class="card" id="section-cloud-llm-wizards">
+          <div class="card-head">
+            <div>
+              <h3>Cloud LLM Custom MCP Connector Setup Wizard</h3>
+              <p class="subtitle">Connect your Super-Desktop-Remote MCP server to your preferred cloud AI platform.</p>
+            </div>
+            <span id="oauth-mode-pill" class="pill online">OAuth 2.1 + Bearer Ready</span>
+          </div>
+
+          <div class="platform-grid">
+            <div class="platform-card" data-platform-card="chatgpt">
+              <div class="platform-top">
+                <span class="platform-name">ChatGPT</span>
+                <span id="plat-status-chatgpt" class="pill offline">Not Configured</span>
+              </div>
+              <span class="platform-auth-tag">Auth: OAuth 2.1 + PKCE + DCR</span>
+              <p class="provider-desc">Guided setup for ChatGPT custom MCP connectors (Business / Enterprise / Edu) with built-in OAuth 2.1 and walkthrough video link.</p>
+              <div class="platform-card-foot">
+                <span id="plat-meta-chatgpt" class="subtitle">Not tested yet</span>
+                <button type="button" class="btn primary sm" data-open-platform="chatgpt">Open ChatGPT Wizard</button>
+              </div>
+            </div>
+
+            <div class="platform-card" data-platform-card="gemini">
+              <div class="platform-top">
+                <span class="platform-name">Google Gemini</span>
+                <span id="plat-status-gemini" class="pill offline">Not Configured</span>
+              </div>
+              <span class="platform-auth-tag">Auth: OAuth 2.1 + PKCE + DCR</span>
+              <p class="provider-desc">Guided setup for Gemini Custom Connected Apps &amp; Developer Mode, including eligibility notice (US 18+ personal account) and manual OAuth fallback.</p>
+              <div class="platform-card-foot">
+                <span id="plat-meta-gemini" class="subtitle">Not tested yet</span>
+                <button type="button" class="btn primary sm" data-open-platform="gemini">Open Gemini Wizard</button>
+              </div>
+            </div>
+
+            <div class="platform-card" data-platform-card="claude">
+              <div class="platform-top">
+                <span class="platform-name">Claude</span>
+                <span id="plat-status-claude" class="pill offline">Not Configured</span>
+              </div>
+              <span class="platform-auth-tag">Auth: OAuth 2.1 or API Key Bearer</span>
+              <p class="provider-desc">Guided setup for Claude Custom Remote MCP Connectors (Pro/Max &amp; Team/Enterprise) supporting OAuth 2.1 or API Key <code>Authorization: Bearer</code>.</p>
+              <div class="platform-card-foot">
+                <span id="plat-meta-claude" class="subtitle">Not tested yet</span>
+                <button type="button" class="btn primary sm" data-open-platform="claude">Open Claude Wizard</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Authentication Mode &amp; OAuth 2.1 + PKCE Control</h3>
+              <p class="subtitle">RFC 9728 Protected Resource Metadata · RFC 8414 Auth Server · RFC 7591 Dynamic Client Registration · PKCE S256</p>
+            </div>
+            <div class="row-gap">
+              <select id="select-auth-mode" class="select">
+                <option value="hybrid">Hybrid: OAuth 2.1 + Static Bearer (Recommended)</option>
+                <option value="oauth_only">OAuth 2.1 Only (Strict)</option>
+                <option value="static_bearer">Static Bearer Token Only</option>
+              </select>
+              <button id="btn-oauth-revoke-all" class="btn danger sm">Revoke All OAuth Tokens</button>
+            </div>
+          </div>
+
+          <label class="field-label">Local PC Owner Approval Code (Required on OAuth 2.1 Consent Screen · Masked by Default)</label>
+          <div class="copy-row">
+            <input id="input-owner-code" type="password" readonly value="••••••••••••••••" />
+            <button id="btn-reveal-owner-code" class="btn secondary sm">Reveal</button>
+            <button id="btn-copy-owner-code" class="btn secondary sm">Copy Code</button>
+            <button id="btn-rotate-owner-code" class="btn danger sm">Rotate Code</button>
+          </div>
+          <div id="owner-code-warn" class="sec-warn-strip hidden">
+            <b>Owner Approval Code Visible:</b> Only enter this code on your own Super-Desktop-Remote OAuth consent screen. Auto-masking in 30 seconds.
+          </div>
+
+          <label class="field-label" style="margin-top:14px;">Static Bearer Auth Token (Masked by Default · Header-Only)</label>
+          <div class="copy-row">
+            <input id="input-token" type="password" readonly value="••••••••••••••••••••••••" />
+            <button id="btn-toggle-token" class="btn secondary sm">Reveal</button>
+            <button id="btn-copy-token" class="btn secondary sm">Copy Credential</button>
+            <button id="btn-regen-token" class="btn danger sm">Rotate Token</button>
+          </div>
+          <div id="token-reveal-warn" class="sec-warn-strip hidden">
+            <b>Sensitive Credential Visible:</b> Do not share screenshots or logs containing this token. Auto-masking in 30 seconds.
+          </div>
+
+          <div class="card-head" style="margin-top:14px;margin-bottom:8px;">
+            <h4>Authorized OAuth 2.1 Clients (<span id="oauth-client-count">0</span>)</h4>
+            <span id="oauth-token-count" class="subtitle">0 active tokens</span>
+          </div>
+          <div id="oauth-clients-list" class="history-list">
+            <div class="subtitle">No OAuth 2.1 clients registered yet. Clients register automatically via DCR when connecting from ChatGPT, Gemini, or Claude.</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>Client JSON Snippet (Redacted · No Plaintext Secret)</h3>
+              <button class="btn secondary sm" data-copy-from="snippet-json">Copy JSON</button>
+            </div>
+            <textarea id="snippet-json" class="code-box" readonly rows="9"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>cURL Health Check (Redacted · No Plaintext Secret)</h3>
+              <button class="btn secondary sm" data-copy-from="snippet-curl">Copy Command</button>
+            </div>
+            <textarea id="snippet-curl" class="code-box" readonly rows="9"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. TAB: TUNNEL MANAGEMENT (TWO-OPTION PERSISTENT TUNNELS ONLY) -->
+      <section id="tab-tunnel" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Persistent Tunnel Management</h3>
+              <p class="subtitle">Only permanent HTTPS tunnels are supported in v1.6.0 so your AI client URLs remain stable across restarts.</p>
+            </div>
+            <span id="tunnel-mgmt-pill" class="pill offline">No Active Tunnel</span>
+          </div>
+
+          <div class="two-col-grid">
             <button type="button" id="card-provider-tailscale" class="provider-card active" data-provider="tailscale">
               <div class="provider-top">
                 <span class="provider-title">Tailscale Funnel</span>
-                <span id="card-pill-tailscale" class="pill offline">STOPPED</span>
+                <span id="card-pill-tailscale" class="pill offline">Stopped</span>
               </div>
-              <p class="provider-desc">Permanent HTTPS URL across restarts via your free Tailnet account.</p>
+              <p class="provider-desc">Recommended. Permanent HTTPS URL across restarts via your free Tailnet account.</p>
               <div class="provider-meta">
-                <span>Type: <b>Permanent</b></span>
+                <span>Role: <b>Primary Recommended</b></span>
                 <span>Requirements: <b>Free Tailscale</b></span>
               </div>
             </button>
@@ -327,24 +582,12 @@
             <button type="button" id="card-provider-cloudflare_named" class="provider-card" data-provider="cloudflare_named">
               <div class="provider-top">
                 <span class="provider-title">Cloudflare Named Tunnel</span>
-                <span id="card-pill-cloudflare_named" class="pill offline">STOPPED</span>
+                <span id="card-pill-cloudflare_named" class="pill offline">Stopped</span>
               </div>
-              <p class="provider-desc">Permanent HTTPS on your own Cloudflare domain via <code>cloudflared</code>.</p>
+              <p class="provider-desc">Fallback. Permanent HTTPS on your own Cloudflare domain via <code>cloudflared</code>.</p>
               <div class="provider-meta">
-                <span>Type: <b>Permanent</b></span>
+                <span>Role: <b>Fallback</b></span>
                 <span>Requirements: <b>Cloudflare + Domain</b></span>
-              </div>
-            </button>
-
-            <button type="button" id="card-provider-cloudflare_quick" class="provider-card" data-provider="cloudflare_quick">
-              <div class="provider-top">
-                <span class="provider-title">Cloudflare Quick Tunnel</span>
-                <span id="card-pill-cloudflare_quick" class="pill offline">STOPPED</span>
-              </div>
-              <p class="provider-desc">Temporary <code>*.trycloudflare.com</code> URL with no account required (JSON-only).</p>
-              <div class="provider-meta">
-                <span>Type: <b>Temporary</b></span>
-                <span>Requirements: <b>No Account</b></span>
               </div>
             </button>
           </div>
@@ -354,7 +597,8 @@
             <div class="card-head" style="margin-top:14px;">
               <h4>Tailscale Funnel (Permanent HTTPS)</h4>
               <div class="row-gap">
-                <span id="tunnel-pill" class="pill offline">NOT INSTALLED</span>
+                <span id="tunnel-pill" class="pill offline">Not Installed</span>
+                <button id="btn-retry-ts" class="btn secondary sm hidden">Retry Verification</button>
                 <button id="btn-test-ts" class="btn secondary sm">Test MCP Connection</button>
                 <button id="btn-ts-funnel" class="btn primary sm">Activate Funnel</button>
               </div>
@@ -367,19 +611,23 @@
             </div>
           </div>
 
-          <!-- OPTION B PANEL: CLOUDFLARE NAMED TUNNEL -->
+          <!-- CLOUDFLARE NAMED TUNNEL PANEL -->
           <div id="panel-cloudflare_named" class="provider-panel hidden">
             <div class="cf-steps" style="margin-top:12px;">
               <div class="cf-step-box">
                 <div class="card-head">
                   <h4>1. Binary &amp; Cloudflare Account Auth</h4>
                   <div class="row-gap">
-                    <span id="cfn-state-pill" class="pill offline">NOT INSTALLED</span>
+                    <span id="cfn-state-pill" class="pill offline">Not Installed</span>
                     <button id="btn-cfn-install" class="btn secondary sm">Install cloudflared</button>
                     <button id="btn-cfn-login" class="btn secondary sm">Cloudflare Login</button>
                   </div>
                 </div>
                 <div id="cfn-info-text" class="subtitle">Install <code>cloudflared</code> and authenticate your Cloudflare account to configure a permanent Named Tunnel.</div>
+                <div id="cf-progress-wrap" class="progress-wrap hidden">
+                  <div class="progress-bar"><div id="cf-progress-fill" class="progress-fill"></div></div>
+                  <div id="cf-progress-text" class="subtitle">Preparing download...</div>
+                </div>
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
@@ -393,10 +641,11 @@
               </div>
               <div class="cf-step-box">
                 <div class="card-head">
-                  <h4>3. Start, Stop &amp; Validate Named Tunnel</h4>
+                  <h4>3. Start, Stop &amp; Verify Named Tunnel</h4>
                   <div class="row-gap">
                     <button id="btn-cfn-start" class="btn primary sm">Start Named Tunnel</button>
                     <button id="btn-cfn-stop" class="btn danger sm hidden">Stop Tunnel</button>
+                    <button id="btn-retry-cfn" class="btn secondary sm hidden">Retry Verification</button>
                     <button id="btn-cfn-test" class="btn secondary sm">Test MCP Connection</button>
                   </div>
                 </div>
@@ -408,131 +657,38 @@
               </div>
             </div>
           </div>
+        </div>
 
-          <!-- OPTION C PANEL: CLOUDFLARE QUICK TUNNEL -->
-          <div id="panel-cloudflare_quick" class="provider-panel hidden">
-            <div class="cf-warning-strip">
-              <b>Temporary &amp; Experimental (JSON-only):</b> Cloudflare Quick Tunnel assigns a new random <code>*.trycloudflare.com</code> URL whenever restarted and does not support SSE streaming. Update your AI client connector each time the URL changes.
+        <!-- BOUNDED AUTO-RECONNECT & LIFECYCLE RECOVERY -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Background Reconnect &amp; Recovery Status</h3>
+              <p class="subtitle">Automatically retries a broken persistent tunnel up to 3 times with visible status — never loops silently forever.</p>
             </div>
-
-            <div class="cf-steps">
-              <!-- Step 1: Prepare -->
-              <div class="cf-step-box">
-                <div class="card-head">
-                  <h4>1. Prepare (Local MCP + cloudflared)</h4>
-                  <div class="row-gap">
-                    <span id="cf-install-pill" class="pill missing">Checking...</span>
-                    <button id="btn-cf-install" class="btn secondary sm">Install cloudflared</button>
-                  </div>
-                </div>
-                <div id="cf-install-info" class="subtitle">Checks local <code>cloudflared.exe</code> or system PATH.</div>
-                <div id="cf-progress-wrap" class="progress-wrap hidden">
-                  <div class="progress-bar"><div id="cf-progress-fill" class="progress-fill"></div></div>
-                  <div id="cf-progress-text" class="subtitle">Preparing download...</div>
-                </div>
-              </div>
-
-              <!-- Step 2: Start & Validate -->
-              <div class="cf-step-box">
-                <div class="card-head">
-                  <h4>2. Start &amp; Validate Quick Tunnel</h4>
-                  <div class="row-gap">
-                    <span id="cf-state-pill" class="pill offline">Stopped</span>
-                    <button id="btn-cf-start" class="btn primary sm">Start Quick Tunnel</button>
-                    <button id="btn-cf-stop" class="btn danger sm hidden">Stop Tunnel</button>
-                  </div>
-                </div>
-                <div id="cf-validation-row" class="validation-row">
-                  <span class="val-chip" id="val-health">/health: —</span>
-                  <span class="val-chip" id="val-init">initialize: —</span>
-                  <span class="val-chip" id="val-tools">tools/list: —</span>
-                  <button id="btn-cf-test" class="btn secondary sm">Test MCP Connection</button>
-                </div>
-              </div>
-
-              <!-- Step 3: Temporary URL -->
-              <div class="cf-step-box">
-                <div class="card-head">
-                  <h4>3. Active Temporary MCP URL</h4>
-                </div>
-                <div class="copy-row">
-                  <input id="input-cf-url" type="text" readonly placeholder="Click 'Start Quick Tunnel' to generate a temporary URL..." />
-                  <button class="btn primary sm" data-copy-from="input-cf-url">Copy URL</button>
-                </div>
-              </div>
-
-              <!-- Step 4: Client-Specific Setup Guides -->
-              <div id="cf-guides-box" class="cf-step-box">
-                <div class="card-head">
-                  <h4>4. Client Setup Guides (Auth Compatibility)</h4>
-                  <div class="guide-tabs">
-                    <button type="button" class="guide-tab active" data-guide="chatgpt">ChatGPT</button>
-                    <button type="button" class="guide-tab" data-guide="gemini">Gemini</button>
-                  </div>
-                </div>
-                <div id="guide-chatgpt" class="guide-pane active">
-                  <ol class="guide-list">
-                    <li>Open ChatGPT Custom MCP / Connector settings (Developer Mode).</li>
-                    <li>Replace the old connector URL with the new <b>Temporary MCP URL</b> above (or create a new connector).</li>
-                    <li><b>Auth note:</b> ChatGPT OAuth-required flows need OAuth 2.1 + PKCE, which v1.1.0 does not bundle yet. Use a client/mode supporting direct Streamable HTTP + Bearer token, or keep <b>Require Bearer Auth Token</b> enabled where supported (e.g., Codex Streamable HTTP).</li>
-                    <li>Save and test a read-only call such as <code>system_stats</code>.</li>
-                  </ol>
-                </div>
-                <div id="guide-gemini" class="guide-pane">
-                  <ol class="guide-list">
-                    <li>Open Gemini / MCP Client connector configuration.</li>
-                    <li>Update the MCP server endpoint to the new <b>Temporary MCP URL</b> above.</li>
-                    <li>Pass the <b>Bearer Auth Token</b> in the <code>Authorization: Bearer &lt;token&gt;</code> header (URL <code>?token=</code> query auth was removed in v1.1.0 for security).</li>
-                    <li>Because Quick Tunnel is JSON-only without SSE, verify <code>tools/list</code> succeeds with the <b>Test MCP Connection</b> button above before use.</li>
-                  </ol>
-                </div>
-              </div>
-            </div>
-
-            <!-- Recent Cloudflare URL History -->
-            <div style="margin-top:12px;">
-              <label class="field-label">Recent Cloudflare URLs (Expired / Inactive History Only)</label>
-              <div id="cf-history-list" class="history-list">
-                <div class="subtitle">No previous Quick Tunnel URLs recorded yet.</div>
-              </div>
-            </div>
+            <button id="btn-lifecycle-reconnect" class="btn secondary sm">Reconnect Now</button>
           </div>
+          <div id="lifecycle-status-text" class="subtitle">Retries used: 0 / 3 · Healthy</div>
+        </div>
+      </section>
 
-          <label class="field-label" style="margin-top:14px;">Local MCP URL (Same PC Only)</label>
+      <!-- 5. TAB: MCP SERVER (LOCAL ENDPOINT, LIVE TOOL CALLS & LIVE LOGS) -->
+      <section id="tab-mcp" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Local MCP Server</h3>
+              <p class="subtitle">Runs locally on 127.0.0.1 and serves Streamable HTTP MCP + OAuth 2.1 endpoints.</p>
+            </div>
+            <span id="mcp-server-pill" class="pill offline">Stopped</span>
+          </div>
+          <label class="field-label">Local MCP URL (Same PC Only)</label>
           <div class="copy-row">
             <input id="input-local-url" type="text" readonly value="http://127.0.0.1:8787/mcp" />
             <button class="btn secondary sm" data-copy-from="input-local-url">Copy Local</button>
           </div>
-
-          <label class="field-label" style="margin-top:12px;">Bearer Auth Token (Header-Only · Fail-Closed)</label>
-          <div class="copy-row">
-            <input id="input-token" type="password" readonly />
-            <button id="btn-toggle-token" class="btn secondary sm">Show</button>
-            <button class="btn secondary sm" data-copy-from="input-token">Copy Token</button>
-            <button id="btn-regen-token" class="btn danger sm">Regenerate</button>
-          </div>
         </div>
 
-        <div class="two-col">
-          <div class="card">
-            <div class="card-head">
-              <h3>Quick Client JSON Snippet (Cursor / VS Code)</h3>
-              <button class="btn secondary sm" data-copy-from="snippet-json">Copy JSON</button>
-            </div>
-            <textarea id="snippet-json" class="code-box" readonly rows="9"></textarea>
-          </div>
-          <div class="card">
-            <div class="card-head">
-              <h3>Quick cURL Health Check</h3>
-              <button class="btn secondary sm" data-copy-from="snippet-curl">Copy Command</button>
-            </div>
-            <textarea id="snippet-curl" class="code-box" readonly rows="9"></textarea>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: LIVE TOOL CALL INSPECTOR -->
-      <section id="tab-inspector" class="tab">
         <div class="card">
           <div class="card-head">
             <h3>Live Cloud LLM Tool Calls (Current Session)</h3>
@@ -542,9 +698,26 @@
             <div class="empty-state">No tool calls yet. Connect an AI client or click "Test Screenshot" above.</div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Real-Time Server &amp; Bridge Logs</h3>
+            <div class="row-gap">
+              <select id="log-filter" class="select">
+                <option value="ALL">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button id="btn-copy-logs" class="btn secondary sm">Copy Logs</button>
+              <button id="btn-clear-logs" class="btn danger sm">Clear</button>
+            </div>
+          </div>
+          <div id="log-console" class="log-console"></div>
+        </div>
       </section>
 
-      <!-- TAB: PERSISTENT HISTORY & RECOVERY -->
+      <!-- 6. TAB: ACTIVITY / TOOL HISTORY -->
       <section id="tab-history" class="tab">
         <div class="kpi-grid">
           <div class="card kpi">
@@ -568,7 +741,7 @@
         <div id="hist-recovery-alert" class="alert-banner hidden">
           <div class="alert-head">
             <div>
-              <strong>⚠ Interrupted Operations Detected</strong>
+              <strong>Interrupted Operations Detected</strong>
               <p class="subtitle">Previous run(s) stopped before completion. Inspect state first — do NOT blindly replay interrupted commands.</p>
             </div>
             <button id="btn-hist-brief-alert" class="btn primary sm">Generate Recovery Brief</button>
@@ -638,26 +811,88 @@
         </div>
       </section>
 
-      <!-- TAB: PERMISSIONS & SANDBOX -->
+      <!-- 7. TAB: LEARNING CENTER -->
+      <section id="tab-learning" class="tab">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Learning Center</h3>
+              <p class="subtitle">Step-by-step guides separating Super-Desktop-Remote steps from external AI provider settings (which providers may update).</p>
+            </div>
+          </div>
+
+          <div class="learning-grid">
+            <div class="learning-card">
+              <h4>1. Getting Started (Install → Connect → Verify → Ready)</h4>
+              <p class="subtitle"><b>Inside Super-Desktop-Remote:</b> Run Guided Setup, pass System Compatibility Check, pick a persistent tunnel, and wait for live verification to turn Ready.</p>
+              <p class="subtitle"><b>Outside the app:</b> Sign in to your Tailscale or Cloudflare account in your browser, then add your permanent HTTPS URL inside ChatGPT, Gemini, or Claude.</p>
+            </div>
+
+            <div class="learning-card">
+              <h4>2. Persistent Tunnels: Tailscale vs Cloudflare Named</h4>
+              <p class="subtitle"><b>Tailscale Funnel (Recommended):</b> Easiest setup, free personal account, no custom domain needed, permanent <code>*.ts.net/mcp</code> URL.</p>
+              <p class="subtitle"><b>Cloudflare Named Tunnel (Fallback):</b> Best if you already manage a custom domain in Cloudflare and want <code>https://mcp.yourdomain.com/mcp</code>.</p>
+            </div>
+
+            <div class="learning-card">
+              <h4>3. Connecting ChatGPT, Google Gemini &amp; Claude</h4>
+              <p class="subtitle"><b>ChatGPT &amp; Gemini:</b> Use built-in OAuth 2.1 + PKCE + DCR. When your local consent page opens, paste your Local PC Owner Approval Code from <b>Connections</b>.</p>
+              <p class="subtitle"><b>Claude:</b> Supports OAuth 2.1 or API Key (<code>Authorization: Bearer</code>). Provider UI menu labels may vary by plan or region.</p>
+              <div class="row-gap">
+                <button type="button" class="btn secondary sm" data-open-platform="chatgpt">ChatGPT Wizard</button>
+                <button type="button" class="btn secondary sm" data-open-platform="gemini">Gemini Wizard</button>
+                <button type="button" class="btn secondary sm" data-open-platform="claude">Claude Wizard</button>
+              </div>
+            </div>
+
+            <div class="learning-card">
+              <h4>4. Troubleshooting, Reconnection &amp; Common Errors</h4>
+              <ul class="guide-list">
+                <li><b>401 Unauthorized:</b> Ensure Authentication Mode is Hybrid/OAuth 2.1 and re-approve if tokens were revoked.</li>
+                <li><b>Tunnel Dropped:</b> Auto-reconnect tries up to 3 times; use <b>Reconnect Now</b> in Tunnel Management after network recovery.</li>
+                <li><b>UAC Prompt Declined:</b> Re-click Install Tailscale and approve Windows UAC to install the service.</li>
+              </ul>
+            </div>
+
+            <div class="learning-card">
+              <h4>5. Video Walkthroughs</h4>
+              <p class="subtitle"><b>ChatGPT Connector Walkthrough:</b> External community/reference video available below (not an official OpenAI or Super-Desktop-Remote endorsement).</p>
+              <p class="subtitle"><b>Tailscale, Cloudflare Named, Gemini &amp; Claude Videos:</b> <i>Planned / Coming Soon — placeholder slots reserved for verified walkthroughs.</i></p>
+              <div class="row-gap">
+                <button type="button" class="btn secondary sm" id="btn-learning-chatgpt-video">Open ChatGPT Setup Video</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. TAB: SETTINGS (PERMISSIONS & SANDBOX) -->
       <section id="tab-permissions" class="tab">
         <div class="card">
           <div class="card-head">
-            <h3>Security &amp; Authentication</h3>
+            <h3>Security, Authentication &amp; Background Lifecycle</h3>
           </div>
           <div class="toggle-grid">
             <div class="toggle-item">
               <div>
-                <div class="toggle-title">Require Bearer Auth Token</div>
-                <div class="toggle-desc">Uses fail-closed <code>crypto.timingSafeEqual</code> header check. Query-string tokens are disabled.</div>
+                <div class="toggle-title">Require Authentication</div>
+                <div class="toggle-desc">Uses fail-closed <code>crypto.timingSafeEqual</code> header check &amp; OAuth 2.1. Cannot be disabled while a public tunnel is active.</div>
               </div>
               <label class="switch"><input id="chk-require-auth" type="checkbox" /><span class="slider"></span></label>
             </div>
             <div class="toggle-item">
               <div>
                 <div class="toggle-title">Enable Folder Sandbox</div>
-                <div class="toggle-desc">Restrict all file/directory tools strictly to canonical Allowed Roots below (symlinks/junctions resolved). <b>Note:</b> PowerShell (<code>run_command</code>) &amp; <code>start_process</code> are NOT confined by Folder Sandbox and default OFF.</div>
+                <div class="toggle-desc">Restrict all file/directory tools strictly to canonical Allowed Roots below. <b>Note:</b> PowerShell (<code>run_command</code>) &amp; <code>start_process</code> default OFF.</div>
               </div>
               <label class="switch"><input id="chk-sandbox" type="checkbox" /><span class="slider"></span></label>
+            </div>
+            <div class="toggle-item">
+              <div>
+                <div class="toggle-title">Bounded Tunnel Auto-Reconnect (Max 3 Retries)</div>
+                <div class="toggle-desc">Automatically attempts bounded recovery if your persistent tunnel drops unexpectedly.</div>
+              </div>
+              <label class="switch"><input id="chk-auto-reconnect" type="checkbox" /><span class="slider"></span></label>
             </div>
           </div>
 
@@ -677,40 +912,93 @@
         </div>
       </section>
 
-      <!-- TAB: LIVE LOGS -->
-      <section id="tab-logs" class="tab">
+      <!-- 9. TAB: ABOUT / UPDATES -->
+      <section id="tab-about" class="tab">
         <div class="card">
           <div class="card-head">
-            <h3>Real-Time Server &amp; Bridge Logs</h3>
-            <div class="row-gap">
-              <select id="log-filter" class="select">
-                <option value="ALL">All Levels</option>
-                <option value="INFO">INFO</option>
-                <option value="WARN">WARN</option>
-                <option value="ERROR">ERROR</option>
-              </select>
-              <button id="btn-copy-logs" class="btn secondary sm">Copy Logs</button>
-              <button id="btn-clear-logs" class="btn danger sm">Clear</button>
+            <div>
+              <h3>About Super-Desktop-Remote</h3>
+              <p class="subtitle">Version <b>1.6.0</b> · Consumer-Grade Self-Hosted MCP Desktop Gateway</p>
             </div>
+            <button id="btn-open-github" class="btn secondary sm">GitHub Releases</button>
           </div>
-          <div id="log-console" class="log-console"></div>
+          <p class="subtitle">Runs locally on Windows with zero cloud relay quotas, persistent HTTPS via Tailscale Funnel or Cloudflare Named Tunnel, OAuth 2.1 + PKCE + DCR authentication, Folder Sandbox, and SQLite session recovery.</p>
         </div>
-      </section>
 
-      <!-- TAB: SYSTEM & SETUP -->
-      <section id="tab-setup" class="tab">
         <div class="card">
           <div class="card-head">
-            <h3>Bundled Engine &amp; Dual Tunnel Bridge Status</h3>
-            <div class="row-gap">
-              <button id="btn-reopen-wizard" class="btn primary sm">Open Guided Setup Wizard</button>
-              <button id="btn-recheck-prereqs" class="btn secondary sm">Refresh Status</button>
+            <div>
+              <h3>In-App Software Updates</h3>
+              <p class="subtitle">Checks official GitHub Releases over HTTPS, verifies SHA-256 checksums when published, and preserves your existing settings and credentials.</p>
             </div>
+            <span id="update-status-pill" class="pill offline">Not Checked</span>
           </div>
-          <div id="prereqs-list" class="prereqs-list"></div>
+          <div id="update-status-msg" class="subtitle" style="margin-bottom:10px;">Current installed version: v1.6.0. Click "Check for Updates" to query GitHub Releases.</div>
+          <div id="update-progress-wrap" class="progress-wrap hidden" style="margin-bottom:10px;">
+            <div class="progress-bar"><div id="update-progress-fill" class="progress-fill"></div></div>
+            <div id="update-progress-text" class="subtitle">Downloading update...</div>
+          </div>
+          <div id="update-sha-text" class="subtitle" style="margin-bottom:10px;"></div>
+          <div class="row-gap">
+            <button id="btn-update-check" class="btn primary sm">Check for Updates</button>
+            <button id="btn-update-download" class="btn secondary sm hidden">Download Update</button>
+            <button id="btn-update-launch" class="btn primary sm hidden">Install Downloaded Update</button>
+          </div>
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- PLATFORM-SPECIFIC CUSTOM MCP SETUP WIZARD MODAL (CHATGPT / GEMINI / CLAUDE) -->
+  <div id="platform-wizard-modal" class="wizard-overlay hidden">
+    <div class="platform-modal-card">
+      <div class="wizard-header">
+        <img src="../../assets/logo.svg" alt="Super-Desktop-Remote" style="width:36px;height:36px;border-radius:9px;flex-shrink:0;" />
+        <div style="flex:1;">
+          <div class="card-head" style="margin-bottom:2px;">
+            <h2 id="pw-title">Platform Setup Wizard</h2>
+            <span id="pw-status-pill" class="pill offline">Not Configured</span>
+          </div>
+          <p id="pw-subtitle" class="subtitle"></p>
+        </div>
+      </div>
+
+      <div class="platform-modal-body">
+        <div class="cf-step-box">
+          <div class="card-head">
+            <h4>Active MCP Endpoint &amp; Authentication Compatibility</h4>
+            <span id="pw-auth-badge" class="platform-auth-tag">OAuth 2.1 + PKCE</span>
+          </div>
+          <div class="copy-row">
+            <input id="pw-endpoint-url" type="text" readonly placeholder="Start a public HTTPS tunnel first..." />
+            <button class="btn primary sm" data-copy-from="pw-endpoint-url">Copy MCP URL</button>
+          </div>
+          <div id="pw-endpoint-note" class="subtitle" style="margin-top:6px;"></div>
+        </div>
+
+        <div id="pw-dynamic-content"></div>
+
+        <div class="cf-step-box">
+          <div class="card-head">
+            <h4>Live Connection &amp; Tools Discovery Test</h4>
+            <button id="pw-btn-run-test" class="btn primary sm">Run Connection &amp; Tools Test</button>
+          </div>
+          <div class="validation-row" style="margin-bottom:8px;">
+            <span class="val-chip" id="pw-chk-health">/health: —</span>
+            <span class="val-chip" id="pw-chk-oauth">OAuth 2.1 Metadata: —</span>
+            <span class="val-chip" id="pw-chk-dcr">DCR: —</span>
+            <span class="val-chip" id="pw-chk-init">initialize: —</span>
+            <span class="val-chip" id="pw-chk-tools">tools/list: —</span>
+          </div>
+          <div id="pw-test-msg" class="subtitle">Click "Run Connection &amp; Tools Test" to verify endpoint reachability, OAuth 2.1 discovery, and MCP tools.</div>
+        </div>
+      </div>
+
+      <div class="wizard-footer">
+        <button id="pw-btn-back" class="btn secondary">Back</button>
+        <button id="pw-btn-close" class="btn primary">Close</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden">Copied!</div>

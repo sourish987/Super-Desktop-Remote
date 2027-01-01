@@ -1,0 +1,268 @@
+'use strict';
+
+/**
+ * Super-Desktop-Remote v1.6.0 — Consumer-Grade Product Transformation Verification Suite
+ * Runs on isolated loopback port 18801 (never touches 8787 or live desktop app state).
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const Module = require('module');
+const os = require('os');
+const path = require('path');
+
+// Electron stub for headless Node.js test execution
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === 'electron') {
+    return {
+      desktopCapturer: { getSources: async () => [] },
+      clipboard: { readText: () => '', writeText: () => {} },
+      screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ size: { width: 1920, height: 1080 } }) },
+    };
+  }
+  return origLoad.apply(this, arguments);
+};
+
+const { ConfigStore } = require('../src/main/config-store');
+const { OAuthManager } = require('../src/main/oauth-manager');
+const McpHttpServer = require('../src/main/mcp-server');
+const { VerificationEngine, VERIFICATION_STATUS, COMPAT_RESULT } = require('../src/main/verification-engine');
+const { UpdateManager, parseSemver, compareSemver } = require('../src/main/update-manager');
+const { LifecycleManager } = require('../src/main/lifecycle-manager');
+const eventBus = require('../src/main/event-bus');
+
+const rootDir = path.join(__dirname, '..');
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
+const mainSrc = fs.readFileSync(path.join(rootDir, 'src/main/main.js'), 'utf8');
+const preloadSrc = fs.readFileSync(path.join(rootDir, 'src/main/preload.js'), 'utf8');
+const indexHtml = fs.readFileSync(path.join(rootDir, 'src/renderer/index.html'), 'utf8');
+const appJs = fs.readFileSync(path.join(rootDir, 'src/renderer/app.js'), 'utf8');
+
+function httpReq(url, method = 'GET', body = null, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const payload = body === null ? null : typeof body === 'string' ? body : JSON.stringify(body);
+    const reqHeaders = { ...headers };
+    if (payload !== null && !reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json';
+    if (payload !== null) reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    const req = http.request(u, { method, headers: reqHeaders, timeout: 8000 }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+(async () => {
+  console.log('\n=== Super-Desktop-Remote v1.6.0 Consumer Transformation Verification ===\n');
+  let passed = 0;
+  let failed = 0;
+
+  async function test(name, fn) {
+    try {
+      await fn();
+      passed++;
+      console.log(`  [PASS] ${name}`);
+    } catch (err) {
+      failed++;
+      console.error(`  [FAIL] ${name}\n         ${err.message}`);
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-v160-'));
+  const port = 18801;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let server = null;
+
+  try {
+    await test('V16-01: Version consistency (1.6.0 across package.json, package-lock.json, main.js, UI)', () => {
+      assert.strictEqual(pkg.version, '1.6.0');
+      assert.strictEqual(lock.version, '1.6.0');
+      assert(mainSrc.includes("version: '1.6.0'"));
+      assert(mainSrc.includes("title: 'Super-Desktop-Remote v1.6.0'"));
+      assert(indexHtml.includes('<title>Super-Desktop-Remote v1.6.0</title>'));
+      assert(appJs.includes("version: '1.6.0'"));
+    });
+
+    await test('V16-02: Complete Cloudflare Quick Tunnel removal from v1.6.0 UI and IPC gates', () => {
+      assert(!indexHtml.includes('wiz-opt-cloudflare_quick'), 'Quick Tunnel onboarding option must be removed');
+      assert(!indexHtml.includes('wiz-flow-cloudflare_quick'), 'Quick Tunnel wizard flow must be removed');
+      assert(!indexHtml.includes('panel-cloudflare_quick'), 'Quick Tunnel dashboard panel must be removed');
+      assert(!/trycloudflare\.com/i.test(indexHtml), 'trycloudflare.com must not appear in index.html');
+      assert(!/cloudflare_quick/i.test(appJs), 'cloudflare_quick must not appear in app.js');
+      assert(mainSrc.includes('Cloudflare Quick Tunnel has been removed in v1.6.0'));
+      assert(mainSrc.includes('Cloudflare Quick Tunnel is not supported in v1.6.0'));
+    });
+
+    await test('V16-03: Safe non-destructive migration of legacy cloudflare_quick config (credentials & roots preserved)', () => {
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-mig-'));
+      fs.writeFileSync(
+        path.join(migDir, 'config.json'),
+        JSON.stringify({
+          port: 8787,
+          authToken: 'sdr_preserved_token_abc123',
+          oauthOwnerCode: 'sdr_owner_preserved_xyz',
+          preferredProvider: 'cloudflare_quick',
+          onboardingMode: 'cloudflare_quick',
+          allowedRoots: ['D:\\Projects'],
+          setupComplete: true,
+        }),
+        'utf8'
+      );
+      const store = new ConfigStore(migDir);
+      const cfg = store.get();
+      assert.strictEqual(cfg.preferredProvider, null, 'preferredProvider must migrate to null');
+      assert.strictEqual(cfg.onboardingMode, null, 'onboardingMode must migrate to null');
+      assert.strictEqual(cfg.migratedFromQuickTunnel, true, 'migratedFromQuickTunnel flag must be set');
+      assert.strictEqual(cfg.authToken, 'sdr_preserved_token_abc123', 'authToken must be preserved');
+      assert.strictEqual(cfg.oauthOwnerCode, 'sdr_owner_preserved_xyz', 'oauthOwnerCode must be preserved');
+      assert.deepStrictEqual(cfg.allowedRoots, ['D:\\Projects'], 'allowedRoots must be preserved');
+      fs.rmSync(migDir, { recursive: true, force: true });
+    });
+
+    await test('V16-04: 4-Stage Consumer Onboarding (Welcome -> Compat -> 2 Persistent Options -> Connect & Verify)', () => {
+      assert(indexHtml.includes('id="wiz-screen-welcome"'));
+      assert(indexHtml.includes('id="wiz-btn-get-started"'));
+      assert(indexHtml.includes('id="wiz-screen-compat"'));
+      assert(indexHtml.includes('id="wiz-screen-select"'));
+      assert(indexHtml.includes('id="wiz-screen-flow"'));
+      assert(indexHtml.includes('id="wiz-opt-tailscale"'));
+      assert(indexHtml.includes('id="wiz-opt-cloudflare_named"'));
+      assert(indexHtml.includes('User Account Control (UAC)'), 'Clear Windows UAC notice must be present');
+      assert(!/Option A\s*[—-]|Option B\s*[—-]|Option C\s*[—-]/i.test(indexHtml), 'Zero internal Option A/B/C labels');
+    });
+
+    await test('V16-05: 9-Section Consumer Desktop Navigation & Learning Center present', () => {
+      const requiredTabs = ['dashboard', 'setup', 'connections', 'tunnel', 'mcp', 'history', 'learning', 'permissions', 'about'];
+      for (const t of requiredTabs) {
+        assert(indexHtml.includes(`data-tab="${t}"`), `Missing nav button for ${t}`);
+        assert(indexHtml.includes(`id="tab-${t}"`), `Missing tab section for ${t}`);
+      }
+      assert(indexHtml.includes('Learning Center'));
+      assert(indexHtml.includes('In-App Software Updates'));
+      assert(indexHtml.includes('System Readiness Overview'));
+    });
+
+    await test('V16-06: Intelligent Verification Engine & System Compatibility Check (no fake Connected state)', async () => {
+      const cfgStore = new ConfigStore(tmpDir);
+      cfgStore.update({ port, requireAuth: true, authMode: 'hybrid' });
+      const oauth = new OAuthManager(tmpDir, cfgStore);
+      server = new McpHttpServer(cfgStore, null, oauth);
+      await server.start();
+
+      const engine = new VerificationEngine({
+        userDataPath: tmpDir,
+        configStore: cfgStore,
+        mcpServer: server,
+        tunnelManager: {
+          getStatus: () => ({ state: 'STOPPED', mcpUrl: '' }),
+          getTailscaleInfo: async () => ({ installed: false }),
+          getCloudflareNamedInfo: async () => ({ installed: false }),
+        },
+        oauthManager: oauth,
+      });
+
+      const compat = await engine.runCompatibilityCheck();
+      assert([COMPAT_RESULT.READY, COMPAT_RESULT.ACTION_REQUIRED, COMPAT_RESULT.NOT_SUPPORTED].includes(compat.overall));
+      assert(Array.isArray(compat.checks) && compat.checks.length >= 6);
+      assert(compat.checks.some((c) => c.id === 'os_arch'));
+      assert(compat.checks.some((c) => c.id === 'permissions' && c.status === COMPAT_RESULT.READY));
+
+      const readiness = engine.evaluateReadinessSnapshot();
+      assert.strictEqual(readiness.stages.mcpServer, VERIFICATION_STATUS.VERIFIED);
+      assert.strictEqual(readiness.stages.tunnel, VERIFICATION_STATUS.NOT_STARTED);
+      assert.strictEqual(readiness.stages.aiClientHandshake, VERIFICATION_STATUS.REQUIRES_USER_ACTION);
+      assert.strictEqual(readiness.ready, false, 'Must NOT report ready when tunnel is not verified');
+    });
+
+    await test('V16-07: Live MCP server reports v1.6.0 on /health and initialize with OAuth 2.1 discovery', async () => {
+      const cfgStore = new ConfigStore(tmpDir);
+      const token = cfgStore.get().authToken;
+      const health = await httpReq(`${baseUrl}/health`);
+      assert.strictEqual(health.status, 200);
+      assert.strictEqual(health.json.version, '1.6.0');
+
+      const init = await httpReq(
+        `${baseUrl}/mcp`,
+        'POST',
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+        { Authorization: `Bearer ${token}` }
+      );
+      assert.strictEqual(init.status, 200);
+      assert.strictEqual(init.json.result.serverInfo.version, '1.6.0');
+    });
+
+    await test('V16-08: LifecycleManager enforces bounded retries (maxRetries=3) & rejects Quick Tunnel / disabled auth', async () => {
+      const cfgStore = new ConfigStore(tmpDir);
+      const lm = new LifecycleManager({
+        configStore: cfgStore,
+        mcpServer: { running: true, port, start: async () => {} },
+        tunnelManager: {
+          getStatus: () => ({ state: 'FAILED' }),
+          startTailscaleFunnel: async () => ({ state: 'FAILED', lastError: 'simulated failure' }),
+        },
+        eventBus,
+        maxRetries: 3,
+      });
+
+      const quickBlock = await lm.attemptBoundedReconnect('cloudflare_quick');
+      assert.strictEqual(quickBlock.ok, false);
+      assert.strictEqual(quickBlock.reason, 'unsupported_provider');
+
+      for (let i = 1; i <= 3; i++) {
+        const r = await lm.attemptBoundedReconnect('tailscale');
+        assert.strictEqual(r.ok, false);
+        assert.strictEqual(lm.getStatus().retryCount, i);
+      }
+      const fourth = await lm.attemptBoundedReconnect('tailscale');
+      assert.strictEqual(fourth.ok, false);
+      assert.strictEqual(fourth.reason, 'retry_limit_reached');
+      assert.strictEqual(lm.getStatus().exhausted, true);
+      lm.stop();
+    });
+
+    await test('V16-09: UpdateManager SemVer comparison & HTTPS allowlisted download host enforcement', async () => {
+      assert.deepStrictEqual(parseSemver('v1.6.0'), [1, 6, 0]);
+      assert.strictEqual(compareSemver('1.6.1', '1.6.0'), 1);
+      assert.strictEqual(compareSemver('1.6.0', '1.6.0'), 0);
+      assert.strictEqual(compareSemver('1.5.9', '1.6.0'), -1);
+
+      const um = new UpdateManager({ currentVersion: '1.6.0', userDataPath: tmpDir });
+      await assert.rejects(
+        () => um.downloadFileVerified('http://github.com/file.exe', path.join(tmpDir, 'x.exe')),
+        /Untrusted update download host/
+      );
+      await assert.rejects(
+        () => um.downloadFileVerified('https://evil.example.com/file.exe', path.join(tmpDir, 'x.exe')),
+        /Untrusted update download host/
+      );
+    });
+
+    await test('V16-10: Single-instance lock, trusted IPC wrapper, and zero renderer secret leakage preserved', () => {
+      assert(mainSrc.includes('app.requestSingleInstanceLock()'));
+      const rawIpc = mainSrc.match(/ipcMain\.handle\(/g) || [];
+      assert.strictEqual(rawIpc.length, 1, 'All IPC handlers must remain wrapped in handleTrusted()');
+      assert(!appJs.includes('state.config?.authToken'));
+      assert(!appJs.includes('state.config?.oauthOwnerCode'));
+      assert(preloadSrc.includes("ipcRenderer.invoke('compat:check')"));
+      assert(preloadSrc.includes("ipcRenderer.invoke('update:check')"));
+    });
+  } finally {
+    if (server) await server.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(`\n=== v1.6.0 Verification Summary: ${passed} passed, ${failed} failed ===\n`);
+  process.exit(failed > 0 ? 1 : 0);
+})();

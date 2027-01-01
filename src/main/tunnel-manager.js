@@ -12,6 +12,8 @@ const {
   TUNNEL_MODES,
   TUNNEL_STATES,
   isValidationPassed,
+  isValidationTimedOut,
+  getStateDisplayMeta,
   evaluateTailscaleState,
   evaluateCloudflareNamedState,
   evaluateCloudflareQuickState,
@@ -128,6 +130,10 @@ class TunnelManager {
     this.activeProvider = null; // 'tailscale' | 'cloudflare_named' | 'cloudflare_quick' | null
     this.publicUrl = null;
     this.running = false;
+    this.lastKnownTailscalePath = null;
+    this.lastTailscaleMeta = { installed: false, dnsName: null, authenticated: false, connected: false };
+    this.lastCloudflareMeta = { installed: false, version: 'Not installed' };
+    this.lastCloudflareNamedMeta = { installed: false, authenticated: false, hostname: '' };
 
     this.cfQuickProc = null;
     this.cfNamedProc = null;
@@ -171,10 +177,12 @@ class TunnelManager {
   getStatus() {
     const active = this.activeProvider ? this.modeStates[this.activeProvider] : null;
     const mcpUrl = this.publicUrl ? `${this.publicUrl.replace(/\/+$/, '')}/mcp` : null;
+    const activeState = active ? active.state : TUNNEL_STATES.STOPPED;
     return {
       running: this.running,
       provider: this.activeProvider,
-      state: active ? active.state : TUNNEL_STATES.STOPPED,
+      state: activeState,
+      display: getStateDisplayMeta(activeState),
       publicUrl: this.publicUrl,
       mcpUrl,
       lastValidation: active ? active.validation : null,
@@ -187,19 +195,39 @@ class TunnelManager {
             ? this.cfNamedSessionStartedAt
             : null,
       modes: {
-        tailscale: { ...this.modeStates.tailscale },
-        cloudflare_named: { ...this.modeStates.cloudflare_named },
-        cloudflare_quick: { ...this.modeStates.cloudflare_quick },
+        tailscale: { ...this.modeStates.tailscale, display: getStateDisplayMeta(this.modeStates.tailscale.state) },
+        cloudflare_named: { ...this.modeStates.cloudflare_named, display: getStateDisplayMeta(this.modeStates.cloudflare_named.state) },
+        cloudflare_quick: { ...this.modeStates.cloudflare_quick, display: getStateDisplayMeta(this.modeStates.cloudflare_quick.state) },
       },
+      prereqs: this.buildAuthoritativePrereqs(),
     };
   }
 
   /* ================= OPTION A: TAILSCALE FUNNEL (PERMANENT HTTPS) ================= */
   async resolveTailscale() {
+    if (this.lastKnownTailscalePath && fs.existsSync(this.lastKnownTailscalePath)) {
+      return this.lastKnownTailscalePath;
+    }
     const res = await execFilePromise('where.exe', ['tailscale.exe'], 5000);
-    if (res.ok && res.stdout) return res.stdout.split(/\r?\n/)[0].trim();
-    const stdPath = 'C:\\Program Files\\Tailscale\\tailscale.exe';
-    if (fs.existsSync(stdPath)) return stdPath;
+    if (res.ok && res.stdout) {
+      const found = res.stdout.split(/\r?\n/)[0].trim();
+      if (found && fs.existsSync(found)) {
+        this.lastKnownTailscalePath = found;
+        return found;
+      }
+    }
+    const candidates = [
+      'C:\\Program Files\\Tailscale\\tailscale.exe',
+      'C:\\Program Files (x86)\\Tailscale\\tailscale.exe',
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Tailscale', 'tailscale.exe') : '',
+      process.env.ProgramW6432 ? path.join(process.env.ProgramW6432, 'Tailscale', 'tailscale.exe') : '',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) {
+        this.lastKnownTailscalePath = c;
+        return c;
+      }
+    }
     return null;
   }
 
@@ -207,6 +235,7 @@ class TunnelManager {
     const slot = this.modeStates.tailscale;
     const tsPath = await this.resolveTailscale();
     if (!tsPath) {
+      this.lastTailscaleMeta = { installed: false, dnsName: null, authenticated: false, connected: false };
       slot.endpointUrl = null;
       slot.state = evaluateTailscaleState({
         installed: false,
@@ -271,6 +300,13 @@ class TunnelManager {
       lastError: slot.lastError,
       wasStopped: slot.wasStopped,
     });
+
+    this.lastTailscaleMeta = {
+      installed: true,
+      dnsName,
+      authenticated,
+      connected,
+    };
 
     if (funnelActive && dnsName && this.activeProvider === TUNNEL_MODES.TAILSCALE) {
       this.running = true;
@@ -356,7 +392,7 @@ class TunnelManager {
     return res;
   }
 
-  async startTailscaleFunnel(port, authToken = '', requireAuth = true) {
+  async startTailscaleFunnel(port, authToken = '', requireAuth = true, opts = {}) {
     const slot = this.modeStates.tailscale;
     slot.lastError = null;
     slot.wasStopped = false;
@@ -411,13 +447,17 @@ class TunnelManager {
     slot.state = TUNNEL_STATES.VALIDATING;
     eventBus.emit('tunnel_status', this.getStatus());
 
-    const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.TAILSCALE);
+    const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.TAILSCALE, opts);
     slot.inFlightAction = null;
     slot.validation = check;
     if (isValidationPassed(check)) {
       slot.state = TUNNEL_STATES.READY;
       slot.lastError = null;
-      eventBus.log('info', 'tailscale', `Tailscale Funnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
+      eventBus.log('info', 'tailscale', `Tailscale Funnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
+    } else if (isValidationTimedOut(check)) {
+      slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+      slot.lastError = check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reinstalling.';
+      eventBus.log('warn', 'tailscale', slot.lastError);
     } else {
       slot.state = TUNNEL_STATES.FAILED;
       slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
@@ -459,6 +499,7 @@ class TunnelManager {
   async getCloudflareInfo() {
     const cfPath = await this.resolveCloudflared();
     if (!cfPath) {
+      this.lastCloudflareMeta = { installed: false, version: 'Not installed' };
       this.modeStates.cloudflare_quick.state = evaluateCloudflareQuickState({
         installed: false,
         lastError: this.modeStates.cloudflare_quick.lastError,
@@ -471,6 +512,8 @@ class TunnelManager {
       };
     }
     const ver = await execFilePromise(cfPath, ['--version'], 5000);
+    const versionStr = (ver.stdout || '').split(/\r?\n/)[0] || 'Installed';
+    this.lastCloudflareMeta = { installed: true, version: versionStr };
     const qSlot = this.modeStates.cloudflare_quick;
     qSlot.state = evaluateCloudflareQuickState({
       installed: true,
@@ -484,7 +527,7 @@ class TunnelManager {
     return {
       installed: true,
       path: cfPath,
-      version: (ver.stdout || '').split(/\r?\n/)[0] || 'Installed',
+      version: versionStr,
       quickState: qSlot.state,
     };
   }
@@ -495,7 +538,7 @@ class TunnelManager {
       apiUrl,
       'GET',
       null,
-      { 'User-Agent': 'Super-Desktop-Remote/1.4.1', Accept: 'application/vnd.github+json' },
+      { 'User-Agent': 'Super-Desktop-Remote/1.5.0', Accept: 'application/vnd.github+json' },
       12000
     );
     if (res.status !== 200 || !Array.isArray(res.json?.assets)) {
@@ -564,7 +607,7 @@ class TunnelManager {
 
         const req = https.get(
           targetUrl,
-          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.4.1' }, timeout: 30000 },
+          { headers: { 'User-Agent': 'Super-Desktop-Remote/1.5.0' }, timeout: 30000 },
           (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
               res.resume();
@@ -640,6 +683,7 @@ class TunnelManager {
     const slot = this.modeStates.cloudflare_named;
     const cfPath = await this.resolveCloudflared();
     if (!cfPath) {
+      this.lastCloudflareNamedMeta = { installed: false, authenticated: false, hostname: savedNamedCfg.hostname || '' };
       slot.state = evaluateCloudflareNamedState({
         installed: false,
         lastError: slot.lastError,
@@ -704,6 +748,12 @@ class TunnelManager {
       lastError: slot.lastError,
       wasStopped: slot.wasStopped,
     });
+
+    this.lastCloudflareNamedMeta = {
+      installed: true,
+      authenticated,
+      hostname: savedNamedCfg.hostname || '',
+    };
 
     return {
       installed: true,
@@ -843,7 +893,7 @@ class TunnelManager {
     return result;
   }
 
-  async startCloudflareNamed(namedCfg, port, authToken = '', requireAuth = true) {
+  async startCloudflareNamed(namedCfg, port, authToken = '', requireAuth = true, opts = {}) {
     const slot = this.modeStates.cloudflare_named;
     slot.lastError = null;
     slot.wasStopped = false;
@@ -910,13 +960,17 @@ class TunnelManager {
         slot.state = TUNNEL_STATES.VALIDATING;
         eventBus.emit('tunnel_status', this.getStatus());
         setTimeout(async () => {
-          const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_NAMED);
+          const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_NAMED, opts);
           slot.inFlightAction = null;
           slot.validation = check;
           if (isValidationPassed(check)) {
             slot.state = TUNNEL_STATES.READY;
             slot.lastError = null;
-            eventBus.log('info', 'cloudflare_named', `Named Tunnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
+            eventBus.log('info', 'cloudflare_named', `Named Tunnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
+          } else if (isValidationTimedOut(check)) {
+            slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+            slot.lastError = check.error || 'Initial MCP validation timed out. Tunnel is active — retry validation without reconfiguring.';
+            eventBus.log('warn', 'cloudflare_named', slot.lastError);
           } else {
             slot.state = TUNNEL_STATES.FAILED;
             slot.lastError = `Endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
@@ -1026,7 +1080,7 @@ class TunnelManager {
   }
 
   /* ================= OPTION C: CLOUDFLARE QUICK TUNNEL (TEMPORARY, NO LOGIN) ================= */
-  async startCloudflareQuick(port, authToken = '', requireAuth = true) {
+  async startCloudflareQuick(port, authToken = '', requireAuth = true, opts = {}) {
     const slot = this.modeStates.cloudflare_quick;
     slot.lastError = null;
     slot.wasStopped = false;
@@ -1090,13 +1144,17 @@ class TunnelManager {
           eventBus.emit('tunnel_status', this.getStatus());
 
           setTimeout(async () => {
-            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_QUICK);
+            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_QUICK, opts);
             slot.inFlightAction = null;
             slot.validation = check;
             if (isValidationPassed(check)) {
               slot.state = TUNNEL_STATES.READY;
               slot.lastError = null;
-              eventBus.log('info', 'cloudflare_quick', `Quick Tunnel READY & validated: ${mcpUrl} (${check.toolsCount} tools)`);
+              eventBus.log('info', 'cloudflare_quick', `Quick Tunnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
+            } else if (isValidationTimedOut(check)) {
+              slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+              slot.lastError = check.error || 'Quick Tunnel URL is active, but initial MCP validation timed out. Retry validation without restarting.';
+              eventBus.log('warn', 'cloudflare_quick', slot.lastError);
             } else {
               slot.state = TUNNEL_STATES.FAILED;
               slot.lastError = `Quick Tunnel endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
@@ -1163,14 +1221,17 @@ class TunnelManager {
         if (!resolved) {
           resolved = true;
           slot.inFlightAction = null;
-          slot.lastError = this.publicUrl
-            ? 'Quick Tunnel URL captured, but MCP validation timed out.'
-            : 'Timed out waiting for trycloudflare.com URL.';
-          slot.state = TUNNEL_STATES.FAILED;
+          if (this.publicUrl) {
+            slot.lastError = 'Quick Tunnel URL captured, but initial MCP validation timed out. Retry validation without restarting.';
+            slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+          } else {
+            slot.lastError = 'Timed out waiting for trycloudflare.com URL.';
+            slot.state = TUNNEL_STATES.FAILED;
+          }
           eventBus.emit('tunnel_status', this.getStatus());
           resolve(this.getStatus());
         }
-      }, 20000);
+      }, 35000);
     });
   }
 
@@ -1206,10 +1267,19 @@ class TunnelManager {
   }
 
   /* ================= ENDPOINT VALIDATION & LIFECYCLE ================= */
-  async testMcpEndpoint(mcpUrl, authToken, requireAuth = true, providerHint = null) {
+  async testMcpEndpoint(mcpUrl, authToken, requireAuth = true, providerHint = null, opts = {}) {
     const cleanMcp = String(mcpUrl || '').trim();
     const healthUrl = cleanMcp.replace(/\/mcp\/?$/i, '/health');
     const authHeaders = requireAuth && authToken ? { Authorization: `Bearer ${authToken}` } : {};
+    const timeoutMs = Math.max(2000, Math.min(60000, Number(opts.timeoutMs) || 15000));
+    const maxRetries = Math.max(0, Math.min(3, opts.maxRetries !== undefined ? Number(opts.maxRetries) : 2));
+    const retryDelayMs = Math.max(250, Math.min(5000, Number(opts.retryDelayMs) || 2000));
+
+    const isTransientError = (errMsg, httpStatus = 0) => {
+      if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
+      return /timed out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up/i.test(String(errMsg || ''));
+    };
+
     const report = {
       url: cleanMcp,
       ts: new Date().toISOString(),
@@ -1218,6 +1288,9 @@ class TunnelManager {
       toolsListOk: false,
       toolsCount: 0,
       ok: false,
+      timedOut: false,
+      attempts: 0,
+      timeoutMs,
       sseNote:
         providerHint === TUNNEL_MODES.CLOUDFLARE_QUICK
           ? 'Cloudflare Quick Tunnel uses JSON-RPC POST mode (SSE streams are not supported).'
@@ -1225,41 +1298,75 @@ class TunnelManager {
       error: null,
     };
 
-    try {
-      const h = await httpRequestJson(healthUrl, 'GET', null, {}, 8000);
-      report.healthOk = h.status === 200 && !!h.json?.ok;
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+      report.attempts = attempt;
+      report.healthOk = false;
+      report.initializeOk = false;
+      report.toolsListOk = false;
+      report.toolsCount = 0;
+      report.timedOut = false;
+      report.error = null;
 
-      const initRes = await httpRequestJson(
-        cleanMcp,
-        'POST',
-        {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.4.1' } },
-        },
-        authHeaders,
-        10000
-      );
-      report.initializeOk = initRes.status === 200 && !!initRes.json?.result?.serverInfo;
+      try {
+        const h = await httpRequestJson(healthUrl, 'GET', null, {}, timeoutMs);
+        report.healthOk = h.status === 200 && !!h.json?.ok;
+        if (!report.healthOk && isTransientError('', h.status) && attempt <= maxRetries) {
+          eventBus.log('warn', 'tunnel', `Validation attempt ${attempt}/${maxRetries + 1}: /health HTTP ${h.status}, retrying...`);
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
 
-      const listRes = await httpRequestJson(
-        cleanMcp,
-        'POST',
-        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-        authHeaders,
-        10000
-      );
-      if (listRes.status === 200 && Array.isArray(listRes.json?.result?.tools)) {
-        report.toolsListOk = true;
-        report.toolsCount = listRes.json.result.tools.length;
-      }
-      report.ok = isValidationPassed(report);
-      if (!report.ok) {
+        const initRes = await httpRequestJson(
+          cleanMcp,
+          'POST',
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-03-26', clientInfo: { name: 'sdr-selftest', version: '1.5.0' } },
+          },
+          authHeaders,
+          timeoutMs
+        );
+        report.initializeOk = initRes.status === 200 && !!initRes.json?.result?.serverInfo;
+
+        const listRes = await httpRequestJson(
+          cleanMcp,
+          'POST',
+          { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+          authHeaders,
+          timeoutMs
+        );
+        if (listRes.status === 200 && Array.isArray(listRes.json?.result?.tools)) {
+          report.toolsListOk = true;
+          report.toolsCount = listRes.json.result.tools.length;
+        }
+
+        report.ok = isValidationPassed(report);
+        if (report.ok) break;
+
         report.error = `health=${report.healthOk} init=${report.initializeOk} tools=${report.toolsListOk}`;
+        const transientStatus = [h.status, initRes.status, listRes.status].find((s) => s === 502 || s === 503 || s === 504);
+        if (transientStatus && attempt <= maxRetries) {
+          eventBus.log('warn', 'tunnel', `Validation attempt ${attempt}/${maxRetries + 1}: transient HTTP ${transientStatus}, retrying...`);
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+        break;
+      } catch (err) {
+        const msg = err.message || String(err);
+        const isTimeout = /timed out|ETIMEDOUT/i.test(msg);
+        report.timedOut = isTimeout;
+        report.error = isTimeout
+          ? `Validation timed out after ${timeoutMs}ms (attempt ${attempt}/${maxRetries + 1})`
+          : msg;
+        if (isTransientError(msg) && attempt <= maxRetries) {
+          eventBus.log('warn', 'tunnel', `Validation attempt ${attempt}/${maxRetries + 1} timed out/transient (${msg}); retrying in ${retryDelayMs}ms...`);
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+        break;
       }
-    } catch (err) {
-      report.error = err.message;
     }
 
     const slot = providerHint ? this.getModeState(providerHint) : null;
@@ -1268,6 +1375,9 @@ class TunnelManager {
       if (report.ok && slot.endpointUrl) {
         slot.state = TUNNEL_STATES.READY;
         slot.lastError = null;
+      } else if (isValidationTimedOut(report) && slot.endpointUrl) {
+        slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
+        slot.lastError = report.error;
       } else if (!report.ok && slot.endpointUrl) {
         slot.state = TUNNEL_STATES.FAILED;
         slot.lastError = report.error;
@@ -1311,15 +1421,28 @@ class TunnelManager {
     return this.getStatus();
   }
 
-  async checkPrereqs(savedNamedCfg = {}) {
-    const ts = await this.getTailscaleInfo();
-    const cf = await this.getCloudflareInfo();
-    const named = await this.getCloudflareNamedInfo(savedNamedCfg);
+  buildAuthoritativePrereqs() {
+    const mapTone = (state) => {
+      if (state === TUNNEL_STATES.READY) return 'ready';
+      if (state === TUNNEL_STATES.NOT_INSTALLED) return 'missing';
+      if (state === TUNNEL_STATES.FAILED) return 'danger';
+      if (state === TUNNEL_STATES.VALIDATION_TIMEOUT) return 'warn';
+      return 'signin';
+    };
+
+    const tsState = this.modeStates.tailscale.state;
+    const tsDisplay = getStateDisplayMeta(tsState);
+    const namedState = this.modeStates.cloudflare_named.state;
+    const namedDisplay = getStateDisplayMeta(namedState);
+    const quickState = this.modeStates.cloudflare_quick.state;
+    const quickDisplay = getStateDisplayMeta(quickState);
+
     return [
       {
         id: 'core_runtime',
         name: 'Core MCP Engine (Bundled)',
         status: 'ready',
+        statusLabel: 'Ready',
         version: `Electron ${process.versions.electron} / Node ${process.versions.node}`,
         note: 'Built directly inside Super-Desktop-Remote.',
       },
@@ -1327,31 +1450,45 @@ class TunnelManager {
         id: 'screen_capture',
         name: 'Native Windows Screen Capture (Bundled)',
         status: 'ready',
+        statusLabel: 'Ready',
         version: 'Built-in desktopCapturer',
         note: 'Returns live desktop/window screenshots in chat.',
       },
       {
         id: 'tailscale',
         name: 'Tailscale Funnel (Permanent HTTPS)',
-        status: ts.state === TUNNEL_STATES.READY ? 'ready' : ts.installed ? 'signin' : 'missing',
-        version: `${ts.state}${ts.dnsName ? ` (${ts.dnsName})` : ''}`,
+        status: mapTone(tsState),
+        statusLabel: tsDisplay.label,
+        state: tsState,
+        version: `${tsDisplay.label}${this.lastTailscaleMeta.dnsName ? ` (${this.lastTailscaleMeta.dnsName})` : ''}`,
         note: 'Independent permanent HTTPS tunnel via Tailnet.',
       },
       {
         id: 'cloudflare_named',
         name: 'Cloudflare Named Tunnel (Permanent HTTPS)',
-        status: named.state === TUNNEL_STATES.READY ? 'ready' : named.installed ? 'signin' : 'missing',
-        version: `${named.state}${named.hostname ? ` (${named.hostname})` : ''}`,
+        status: mapTone(namedState),
+        statusLabel: namedDisplay.label,
+        state: namedState,
+        version: `${namedDisplay.label}${this.lastCloudflareNamedMeta.hostname ? ` (${this.lastCloudflareNamedMeta.hostname})` : ''}`,
         note: 'Independent permanent HTTPS tunnel using your Cloudflare domain.',
       },
       {
         id: 'cloudflare_quick',
         name: 'Cloudflare Quick Tunnel (Temporary HTTPS)',
-        status: cf.quickState === TUNNEL_STATES.READY ? 'ready' : cf.installed ? 'signin' : 'missing',
-        version: `${cf.quickState} (${cf.version})`,
+        status: mapTone(quickState),
+        statusLabel: quickDisplay.label,
+        state: quickState,
+        version: `${quickDisplay.label}${this.lastCloudflareMeta.installed ? ` (${this.lastCloudflareMeta.version})` : ''}`,
         note: 'Account-less temporary HTTPS URL per session (JSON-only).',
       },
     ];
+  }
+
+  async checkPrereqs(savedNamedCfg = {}) {
+    await this.getTailscaleInfo();
+    await this.getCloudflareInfo();
+    await this.getCloudflareNamedInfo(savedNamedCfg);
+    return this.buildAuthoritativePrereqs();
   }
 }
 

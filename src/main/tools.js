@@ -29,7 +29,20 @@ function resolveCanonicalPath(targetPath) {
 }
 
 function assertPathAllowed(targetPath, config) {
-  const resolved = path.resolve(String(targetPath || ''));
+  const raw = String(targetPath || '');
+  // P0-10: Reject null bytes, UNC paths, Windows device namespaces, and NTFS Alternate Data Streams
+  if (!raw || raw.includes('\0')) {
+    throw new Error('Access denied: invalid or empty path (null byte rejected).');
+  }
+  if (/^\\\\[?.]\\/.test(raw) || /^\\\\[^\\]+\\[^\\]+/.test(raw)) {
+    throw new Error(`Access denied: UNC or Windows device paths are blocked ("${raw}").`);
+  }
+  // Allow single drive-letter colon (e.g. C:\foo), reject any additional colon (NTFS ADS)
+  const colonMatches = raw.match(/:/g) || [];
+  if (colonMatches.length > 1 || (colonMatches.length === 1 && !/^[a-zA-Z]:[\\/]/.test(raw))) {
+    throw new Error(`Access denied: alternate data streams or invalid colon syntax blocked ("${raw}").`);
+  }
+  const resolved = path.resolve(raw);
   if (!config.sandboxEnabled) return resolved;
   const roots = Array.isArray(config.allowedRoots) ? config.allowedRoots : [];
   if (roots.length === 0) {

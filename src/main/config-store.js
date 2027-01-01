@@ -26,8 +26,18 @@ const DEFAULT_PERMISSIONS = {
   history_write: true,
 };
 
+const AUTH_MODES = Object.freeze({
+  HYBRID: 'hybrid',
+  OAUTH_ONLY: 'oauth_only',
+  STATIC_BEARER: 'static_bearer',
+});
+
 function generateToken() {
   return 'sdr_' + crypto.randomBytes(24).toString('base64url');
+}
+
+function generateOwnerCode() {
+  return 'sdr_owner_' + crypto.randomBytes(12).toString('base64url');
 }
 
 class ConfigStore {
@@ -43,13 +53,21 @@ class ConfigStore {
       port: 8787,
       host: '127.0.0.1',
       requireAuth: true,
+      authMode: AUTH_MODES.HYBRID, // 'hybrid' | 'oauth_only' | 'static_bearer'
       authToken: generateToken(),
+      tokenRotatedAt: new Date().toISOString(),
+      legacyTokenExposureWarning: false,
+      oauthOwnerCode: generateOwnerCode(),
+      validationTimeoutMs: 15000,
+      validationMaxRetries: 2,
       sandboxEnabled: true,
       allowedRoots: [defaultRoot],
       autoStartServer: true,
+      autoReconnectTunnel: true,
       setupComplete: false,
       preferredProvider: null,
       onboardingMode: null,
+      migratedFromQuickTunnel: false,
       permanentMcpUrl: '',
       cloudflareNamed: {
         tunnelName: '',
@@ -60,6 +78,11 @@ class ConfigStore {
       },
       lastCloudflareUrl: '',
       cloudflareHistory: [],
+      platformConnections: {
+        chatgpt: { status: 'Not Configured', lastTestedAt: null },
+        gemini: { status: 'Not Configured', lastTestedAt: null },
+        claude: { status: 'Not Configured', lastTestedAt: null },
+      },
       screenshotMaxWidth: 1280,
       screenshotQuality: 78,
       commandTimeoutMs: 30000,
@@ -80,18 +103,39 @@ class ConfigStore {
       if (fs.existsSync(this.filePath)) {
         const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
         const defaults = this.getDefaults();
-        return {
+        // Detect pre-v1.5.0 token that was previously rendered in plaintext UI:
+        // NEVER silently rotate credentials during upgrade; flag a rotation notice instead.
+        const isLegacyPre150 = Boolean(raw.authToken && !raw.tokenRotatedAt);
+        // v1.6.0 migration: Cloudflare Quick Tunnel is removed; migrate smoothly to persistent selection
+        const hadQuickTunnel =
+          raw.preferredProvider === 'cloudflare_quick' ||
+          raw.preferredProvider === 'cloudflare' ||
+          raw.onboardingMode === 'cloudflare_quick';
+        const merged = {
           ...defaults,
           ...raw,
+          preferredProvider: hadQuickTunnel ? null : raw.preferredProvider ?? defaults.preferredProvider,
+          onboardingMode: hadQuickTunnel ? null : raw.onboardingMode ?? defaults.onboardingMode,
+          migratedFromQuickTunnel: hadQuickTunnel ? true : Boolean(raw.migratedFromQuickTunnel),
+          tokenRotatedAt: raw.tokenRotatedAt || null,
+          legacyTokenExposureWarning: isLegacyPre150 ? true : Boolean(raw.legacyTokenExposureWarning),
+          oauthOwnerCode: raw.oauthOwnerCode || generateOwnerCode(),
+          authMode: Object.values(AUTH_MODES).includes(raw.authMode) ? raw.authMode : AUTH_MODES.HYBRID,
           cloudflareNamed: {
             ...defaults.cloudflareNamed,
             ...(raw.cloudflareNamed || {}),
+          },
+          platformConnections: {
+            ...defaults.platformConnections,
+            ...(raw.platformConnections || {}),
           },
           permissions: {
             ...defaults.permissions,
             ...(raw.permissions || {}),
           },
         };
+        if (!raw.oauthOwnerCode) this.save(merged);
+        return merged;
       }
     } catch {
       // fall through to defaults
@@ -119,8 +163,11 @@ class ConfigStore {
       cloudflareNamed: patch.cloudflareNamed
         ? { ...(this.config.cloudflareNamed || {}), ...patch.cloudflareNamed }
         : this.config.cloudflareNamed,
+      platformConnections: patch.platformConnections
+        ? { ...(this.config.platformConnections || {}), ...patch.platformConnections }
+        : this.config.platformConnections,
       permissions: {
-        ...this.config.permissions,
+        ...defaultsSafe(this.config.permissions),
         ...(patch.permissions || {}),
       },
     };
@@ -128,8 +175,22 @@ class ConfigStore {
   }
 
   regenerateToken() {
-    return this.update({ authToken: generateToken() });
+    return this.update({
+      authToken: generateToken(),
+      tokenRotatedAt: new Date().toISOString(),
+      legacyTokenExposureWarning: false,
+    });
+  }
+
+  rotateOAuthOwnerCode() {
+    return this.update({
+      oauthOwnerCode: generateOwnerCode(),
+    });
   }
 }
 
-module.exports = { ConfigStore, DEFAULT_PERMISSIONS };
+function defaultsSafe(obj) {
+  return obj && typeof obj === 'object' ? obj : { ...DEFAULT_PERMISSIONS };
+}
+
+module.exports = { ConfigStore, DEFAULT_PERMISSIONS, AUTH_MODES };

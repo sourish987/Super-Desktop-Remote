@@ -390,8 +390,8 @@ async function main() {
     // -----------------------------------------------------------------------
     // Test G — Existing Features, 3-Mode Dashboard & Packaging Regression
     // -----------------------------------------------------------------------
-    await test('Test G: Dashboard supports all 3 modes, 20 permissions, 25 tools, v1.4.1 metadata & custom icons', () => {
-      assert.strictEqual(pkg.version, '1.4.1');
+    await test('Test G: Dashboard supports all 3 modes, 20 permissions, 25 tools, valid SemVer & custom icons', () => {
+      assert(/^\d+\.\d+\.\d+$/.test(pkg.version));
       assert.strictEqual(Object.keys(DEFAULT_PERMISSIONS).length, 20);
       assert.strictEqual(TOOL_DEFS.length, 25);
       assert(/id="card-provider-tailscale"/.test(indexHtml));
