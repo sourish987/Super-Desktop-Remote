@@ -187,17 +187,14 @@ class TunnelManager {
       mcpUrl,
       lastValidation: active ? active.validation : null,
       lastError: active ? active.lastError : null,
-      temporary: this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK,
+      temporary: false,
       sessionStartedAt:
-        this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK
-          ? this.cfQuickSessionStartedAt
-          : this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED
-            ? this.cfNamedSessionStartedAt
-            : null,
+        this.activeProvider === TUNNEL_MODES.CLOUDFLARE_NAMED
+          ? this.cfNamedSessionStartedAt
+          : null,
       modes: {
         tailscale: { ...this.modeStates.tailscale, display: getStateDisplayMeta(this.modeStates.tailscale.state) },
         cloudflare_named: { ...this.modeStates.cloudflare_named, display: getStateDisplayMeta(this.modeStates.cloudflare_named.state) },
-        cloudflare_quick: { ...this.modeStates.cloudflare_quick, display: getStateDisplayMeta(this.modeStates.cloudflare_quick.state) },
       },
       prereqs: this.buildAuthoritativePrereqs(),
     };
@@ -1079,160 +1076,9 @@ class TunnelManager {
     return this.getStatus();
   }
 
-  /* ================= OPTION C: CLOUDFLARE QUICK TUNNEL (TEMPORARY, NO LOGIN) ================= */
-  async startCloudflareQuick(port, authToken = '', requireAuth = true, opts = {}) {
-    const slot = this.modeStates.cloudflare_quick;
-    slot.lastError = null;
-    slot.wasStopped = false;
-    slot.validation = null;
-    slot.endpointUrl = null;
-
-    await this.stopCloudflareQuick();
-    await this.stopCloudflareNamed();
-
-    const cfPath = await this.resolveCloudflared();
-    if (!cfPath) {
-      slot.state = TUNNEL_STATES.NOT_INSTALLED;
-      slot.lastError = 'cloudflared.exe is not installed yet. Click "Install cloudflared" first.';
-      throw new Error(slot.lastError);
-    }
-
-    this.activeProvider = TUNNEL_MODES.CLOUDFLARE_QUICK;
-    this.publicUrl = null;
-    this.running = true;
-    this.cfQuickSessionStartedAt = new Date().toISOString();
-    slot.inFlightAction = 'activating';
-    slot.state = TUNNEL_STATES.ACTIVATING;
-    eventBus.emit('tunnel_status', this.getStatus());
-    eventBus.log('info', 'cloudflare_quick', `Starting Quick Tunnel -> http://127.0.0.1:${port}`);
-
-    return new Promise((resolve, reject) => {
-      let proc;
-      try {
-        proc = spawn(
-          cfPath,
-          ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
-          { windowsHide: true }
-        );
-      } catch (err) {
-        slot.inFlightAction = null;
-        slot.lastError = `Failed to spawn cloudflared: ${err.message}`;
-        slot.state = TUNNEL_STATES.FAILED;
-        this.running = false;
-        this.publicUrl = null;
-        eventBus.emit('tunnel_status', this.getStatus());
-        return reject(new Error(slot.lastError));
-      }
-      this.cfQuickProc = proc;
-      let resolved = false;
-      const lineBuffers = { stdout: '', stderr: '' };
-
-      const processLine = (raw) => {
-        const line = raw.trim();
-        if (!line) return;
-        eventBus.log('info', 'cloudflare_quick', line);
-        const match = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-        if (match && !this.publicUrl) {
-          this.publicUrl = match[0];
-          const mcpUrl = `${this.publicUrl}/mcp`;
-          slot.endpointUrl = mcpUrl;
-          slot.state = TUNNEL_STATES.ACTIVE;
-          eventBus.emit('tunnel_status', this.getStatus());
-
-          slot.inFlightAction = 'validating';
-          slot.state = TUNNEL_STATES.VALIDATING;
-          eventBus.emit('tunnel_status', this.getStatus());
-
-          setTimeout(async () => {
-            const check = await this.testMcpEndpoint(mcpUrl, authToken, requireAuth, TUNNEL_MODES.CLOUDFLARE_QUICK, opts);
-            slot.inFlightAction = null;
-            slot.validation = check;
-            if (isValidationPassed(check)) {
-              slot.state = TUNNEL_STATES.READY;
-              slot.lastError = null;
-              eventBus.log('info', 'cloudflare_quick', `Quick Tunnel Ready — Validated: ${mcpUrl} (${check.toolsCount} tools)`);
-            } else if (isValidationTimedOut(check)) {
-              slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
-              slot.lastError = check.error || 'Quick Tunnel URL is active, but initial MCP validation timed out. Retry validation without restarting.';
-              eventBus.log('warn', 'cloudflare_quick', slot.lastError);
-            } else {
-              slot.state = TUNNEL_STATES.FAILED;
-              slot.lastError = `Quick Tunnel endpoint validation failed: ${check.error || 'MCP check did not pass'}`;
-              eventBus.log('error', 'cloudflare_quick', slot.lastError);
-            }
-            eventBus.emit('tunnel_status', this.getStatus());
-            if (!resolved) {
-              resolved = true;
-              resolve(this.getStatus());
-            }
-          }, 1800);
-        }
-      };
-
-      const makeStreamHandler = (streamName) => (buf) => {
-        lineBuffers[streamName] += buf.toString('utf8');
-        const parts = lineBuffers[streamName].split(/\r?\n/);
-        lineBuffers[streamName] = parts.pop() || '';
-        for (const line of parts) processLine(line);
-      };
-
-      proc.stdout.on('data', makeStreamHandler('stdout'));
-      proc.stderr.on('data', makeStreamHandler('stderr'));
-
-      proc.on('error', (err) => {
-        eventBus.log('error', 'cloudflare_quick', `cloudflared process error: ${err.message}`);
-        this.cfQuickProc = null;
-        slot.inFlightAction = null;
-        slot.lastError = `cloudflared error: ${err.message}`;
-        slot.state = TUNNEL_STATES.FAILED;
-        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK) {
-          this.running = false;
-          this.publicUrl = null;
-          eventBus.emit('tunnel_status', this.getStatus());
-        }
-        if (!resolved) {
-          resolved = true;
-          reject(new Error(slot.lastError));
-        }
-      });
-
-      proc.on('close', (code) => {
-        if (lineBuffers.stdout) processLine(lineBuffers.stdout);
-        if (lineBuffers.stderr) processLine(lineBuffers.stderr);
-        eventBus.log('warn', 'cloudflare_quick', `cloudflared Quick Tunnel exited with code ${code}`);
-        this.cfQuickProc = null;
-        slot.inFlightAction = null;
-        if (this.activeProvider === TUNNEL_MODES.CLOUDFLARE_QUICK) {
-          this.running = false;
-          this.publicUrl = null;
-          slot.state = code === 0 ? TUNNEL_STATES.STOPPED : TUNNEL_STATES.FAILED;
-          if (code !== 0 && !slot.lastError) {
-            slot.lastError = `cloudflared exited before generating a URL (code ${code}).`;
-          }
-          eventBus.emit('tunnel_status', this.getStatus());
-        }
-        if (!resolved) {
-          resolved = true;
-          reject(new Error(slot.lastError || `cloudflared exited before generating a URL (code ${code}).`));
-        }
-      });
-
-      setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          slot.inFlightAction = null;
-          if (this.publicUrl) {
-            slot.lastError = 'Quick Tunnel URL captured, but initial MCP validation timed out. Retry validation without restarting.';
-            slot.state = TUNNEL_STATES.VALIDATION_TIMEOUT;
-          } else {
-            slot.lastError = 'Timed out waiting for trycloudflare.com URL.';
-            slot.state = TUNNEL_STATES.FAILED;
-          }
-          eventBus.emit('tunnel_status', this.getStatus());
-          resolve(this.getStatus());
-        }
-      }, 35000);
-    });
+  /* ================= REMOVED IN v1.6.0: CLOUDFLARE QUICK TUNNEL ================= */
+  async startCloudflareQuick() {
+    throw new Error('Cloudflare Quick Tunnel has been removed in v1.6.0. Please use Tailscale Funnel or Cloudflare Named Tunnel for a persistent HTTPS endpoint.');
   }
 
   async stopCloudflareQuick() {
@@ -1434,8 +1280,6 @@ class TunnelManager {
     const tsDisplay = getStateDisplayMeta(tsState);
     const namedState = this.modeStates.cloudflare_named.state;
     const namedDisplay = getStateDisplayMeta(namedState);
-    const quickState = this.modeStates.cloudflare_quick.state;
-    const quickDisplay = getStateDisplayMeta(quickState);
 
     return [
       {
@@ -1471,15 +1315,6 @@ class TunnelManager {
         state: namedState,
         version: `${namedDisplay.label}${this.lastCloudflareNamedMeta.hostname ? ` (${this.lastCloudflareNamedMeta.hostname})` : ''}`,
         note: 'Independent permanent HTTPS tunnel using your Cloudflare domain.',
-      },
-      {
-        id: 'cloudflare_quick',
-        name: 'Cloudflare Quick Tunnel (Temporary HTTPS)',
-        status: mapTone(quickState),
-        statusLabel: quickDisplay.label,
-        state: quickState,
-        version: `${quickDisplay.label}${this.lastCloudflareMeta.installed ? ` (${this.lastCloudflareMeta.version})` : ''}`,
-        note: 'Account-less temporary HTTPS URL per session (JSON-only).',
       },
     ];
   }

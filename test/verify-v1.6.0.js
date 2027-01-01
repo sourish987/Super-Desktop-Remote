@@ -454,6 +454,20 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
         fs.rmSync(cDir, { recursive: true, force: true });
       }
     });
+
+    await test('V16-15: TunnelManager removes cloudflare_quick from prereqs/status and blocks Quick Tunnel startup', async () => {
+      const TunnelManager = require('../src/main/tunnel-manager');
+      const tm = new TunnelManager(tmpDir);
+      const prereqs = tm.buildAuthoritativePrereqs();
+      assert(!prereqs.some((p) => p.id === 'cloudflare_quick'), 'cloudflare_quick must not appear in prereqs');
+      assert(prereqs.some((p) => p.id === 'tailscale'), 'tailscale must remain in prereqs');
+      assert(prereqs.some((p) => p.id === 'cloudflare_named'), 'cloudflare_named must remain in prereqs');
+
+      const status = tm.getStatus();
+      assert.strictEqual(status.temporary, false);
+      assert.deepStrictEqual(Object.keys(status.modes).sort(), ['cloudflare_named', 'tailscale']);
+      await assert.rejects(() => tm.startCloudflareQuick(8787), /removed in v1\.6\.0/i);
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
