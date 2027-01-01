@@ -468,6 +468,34 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
       assert.deepStrictEqual(Object.keys(status.modes).sort(), ['cloudflare_named', 'tailscale']);
       await assert.rejects(() => tm.startCloudflareQuick(8787), /removed in v1\.6\.0/i);
     });
+
+    await test('V16-16: before-quit stops all managed tunnels (including Tailscale) before stopping MCP server', async () => {
+      const quitBlock = (mainSrc.match(/app\.on\('before-quit'[\s\S]*?\n\}\);/) || [])[0] || '';
+      assert(quitBlock.includes('await tunnelManager.stop()'), 'before-quit must call tunnelManager.stop()');
+      assert(!quitBlock.includes('stopCloudflare()'), 'before-quit must not leave Tailscale running via stopCloudflare()');
+      assert(
+        quitBlock.indexOf('tunnelManager.stop()') < quitBlock.indexOf('mcpServer.stop()'),
+        'Managed tunnels must stop BEFORE local MCP server shuts down'
+      );
+
+      const TunnelManager = require('../src/main/tunnel-manager');
+      const tm = new TunnelManager(tmpDir);
+      const calls = [];
+      tm.stopCloudflareQuick = async () => { calls.push('cf_quick'); };
+      tm.stopCloudflareNamed = async () => { calls.push('cf_named'); };
+      tm.stopTailscaleFunnel = async () => { calls.push('tailscale'); tm.activeProvider = null; tm.tailscaleStartedByApp = false; };
+      tm.activeProvider = 'tailscale';
+      tm.tailscaleStartedByApp = true;
+      await tm.stop();
+      assert.deepStrictEqual(calls, ['cf_quick', 'cf_named', 'tailscale']);
+
+      // Does NOT stop an unmanaged Tailscale Funnel if SDR did not start it
+      calls.length = 0;
+      tm.activeProvider = null;
+      tm.tailscaleStartedByApp = false;
+      await tm.stop();
+      assert.deepStrictEqual(calls, ['cf_quick', 'cf_named']);
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

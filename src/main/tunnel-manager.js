@@ -139,6 +139,7 @@ class TunnelManager {
     this.cfNamedProc = null;
     this.cfQuickSessionStartedAt = null;
     this.cfNamedSessionStartedAt = null;
+    this.tailscaleStartedByApp = false;
 
     // Independent per-mode state tracking (zero cross-mode leakage)
     this.modeStates = {
@@ -439,6 +440,7 @@ class TunnelManager {
     const mcpUrl = `${publicBase}/mcp`;
     this.publicUrl = publicBase;
     this.running = true;
+    this.tailscaleStartedByApp = true;
     slot.endpointUrl = mcpUrl;
     slot.inFlightAction = 'validating';
     slot.state = TUNNEL_STATES.VALIDATING;
@@ -480,6 +482,7 @@ class TunnelManager {
       this.activeProvider = null;
       this.publicUrl = null;
     }
+    this.tailscaleStartedByApp = false;
     eventBus.log('info', 'tailscale', 'Tailscale Funnel disabled.');
     eventBus.emit('tunnel_status', this.getStatus());
     return this.getStatus();
@@ -1245,7 +1248,7 @@ class TunnelManager {
     }
     await this.stopCloudflareQuick();
     await this.stopCloudflareNamed();
-    if (this.activeProvider === TUNNEL_MODES.TAILSCALE) {
+    if (this.activeProvider === TUNNEL_MODES.TAILSCALE || this.tailscaleStartedByApp) {
       return this.stopTailscaleFunnel();
     }
     return this.getStatus();

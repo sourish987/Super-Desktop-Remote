@@ -715,7 +715,7 @@ app.on('before-quit', (event) => {
   (async () => {
     try {
       if (lifecycleManager) lifecycleManager.stop();
-      if (tunnelManager) await tunnelManager.stopCloudflare();
+      if (tunnelManager) await tunnelManager.stop();
       if (mcpServer) await mcpServer.stop();
       if (historyStore) {
         historyStore.finishCurrentRun('COMPLETED', 'Closed cleanly');
