@@ -205,7 +205,7 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
 
     await test('V16-08: LifecycleManager enforces bounded retries (maxRetries=3) & rejects Quick Tunnel / disabled auth', async () => {
       const cfgStore = new ConfigStore(tmpDir);
-      const lm = new LifecycleManager({
+        const lm = new LifecycleManager({
         configStore: cfgStore,
         mcpServer: { running: true, port, start: async () => {} },
         tunnelManager: {
@@ -214,6 +214,7 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
         },
         eventBus,
         maxRetries: 3,
+        baseBackoffMs: 0,
       });
 
       const quickBlock = await lm.attemptBoundedReconnect('cloudflare_quick');
@@ -495,6 +496,69 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
       tm.tailscaleStartedByApp = false;
       await tm.stop();
       assert.deepStrictEqual(calls, ['cf_quick', 'cf_named']);
+    });
+
+    await test('V16-17: LifecycleManager applies bounded exponential backoff, resets on success, and cancels on stop()', async () => {
+      const cfgStore = new ConfigStore(tmpDir);
+      const delays = [];
+      let cleared = 0;
+      let shouldSucceed = false;
+      const lm = new LifecycleManager({
+        configStore: cfgStore,
+        mcpServer: { running: true, port, start: async () => {} },
+        tunnelManager: {
+          getStatus: () => ({ state: 'FAILED' }),
+          startTailscaleFunnel: async () => (shouldSucceed ? { state: 'READY' } : { state: 'FAILED', lastError: 'net down' }),
+        },
+        eventBus,
+        maxRetries: 3,
+        baseBackoffMs: 1000,
+        maxBackoffMs: 5000,
+        setTimeoutFn: (fn, ms) => {
+          delays.push(ms);
+          queueMicrotask(fn);
+          return { id: delays.length, unref: () => {} };
+        },
+        clearTimeoutFn: () => { cleared++; },
+        nowFn: () => 1000000,
+      });
+
+      assert.strictEqual(lm.computeBackoffMs(1), 1000);
+      assert.strictEqual(lm.computeBackoffMs(2), 2000);
+      assert.strictEqual(lm.computeBackoffMs(3), 4000);
+      assert.strictEqual(lm.computeBackoffMs(4), 5000, 'Backoff must cap at maxBackoffMs');
+
+      await lm.attemptBoundedReconnect('tailscale'); // attempt 1 (immediate)
+      await lm.attemptBoundedReconnect('tailscale'); // attempt 2 (waits 2000ms)
+      assert.deepStrictEqual(delays, [2000]);
+      assert.strictEqual(lm.getStatus().retryCount, 2);
+      assert.strictEqual(lm.getStatus().exhausted, false);
+
+      // Recovery success resets retry state
+      shouldSucceed = true;
+      const okRes = await lm.attemptBoundedReconnect('tailscale'); // attempt 3 (waits 4000ms)
+      assert.strictEqual(okRes.ok, true);
+      assert.deepStrictEqual(delays, [2000, 4000]);
+      assert.strictEqual(lm.getStatus().retryCount, 0);
+      assert.strictEqual(lm.getStatus().exhausted, false);
+      assert.strictEqual(lm.getStatus().nextRetryAt, null);
+
+      // stop() prevents further reconnects and cancels timers
+      const lmStop = new LifecycleManager({
+        configStore: cfgStore,
+        mcpServer: { running: true, port, start: async () => {} },
+        tunnelManager: { getStatus: () => ({ state: 'FAILED' }), startTailscaleFunnel: async () => ({ state: 'READY' }) },
+        eventBus,
+        maxRetries: 3,
+        baseBackoffMs: 1000,
+        clearTimeoutFn: () => { cleared++; },
+      });
+      lmStop.backoffTimer = { id: 99 };
+      lmStop.stop();
+      assert(cleared >= 1, 'stop() must clear pending backoff timer');
+      const blocked = await lmStop.attemptBoundedReconnect('tailscale');
+      assert.strictEqual(blocked.ok, false);
+      assert.strictEqual(blocked.reason, 'stopped');
     });
   } finally {
     if (server) await server.stop();
