@@ -339,6 +339,52 @@ function httpReq(url, method = 'GET', body = null, headers = {}) {
         fs.rmSync(oDir, { recursive: true, force: true });
       }
     });
+
+    await test('V16-13: HistoryStore redacts all OAuth credential patterns while preserving normal text', () => {
+      const hDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-hist-redact-'));
+      const { HistoryStore } = require('../src/main/history-store');
+      const hs = new HistoryStore(hDir);
+      try {
+        hs.startNewRun({ clientName: 'redact-test' });
+        const secrets = {
+          at: 'sdro_at_AbCdEfGhIjKlMnOpQrSt',
+          rt: 'sdro_rt_ZyXwVuTsRqPoNmLkJiHg',
+          code: 'sdro_code_1234567890abcdef',
+          csec: 'sdr_csec_SecretClientValue99',
+          owner: 'sdr_owner_MyOwnerCode1234',
+          rawOwner: 'myPlainOwnerCode',
+          bearer: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+        };
+        const rec = hs.recordToolStart({
+          toolName: 'mock_oauth_diag',
+          args: {
+            note: 'Safe diagnostic note for project alpha',
+            owner_code: secrets.rawOwner,
+            oauthOwnerCode: secrets.owner,
+            payload: `at=${secrets.at} rt=${secrets.rt} code=${secrets.code} csec=${secrets.csec}`,
+          },
+        });
+        hs.recordToolFinish({
+          toolCallId: rec.toolCallId,
+          status: 'FAILED',
+          durationMs: 12,
+          resultPreview: `Authorization: ${secrets.bearer} owner_code=${secrets.rawOwner} ok=true`,
+          errorText: `oauthOwnerCode="${secrets.rawOwner}" leaked ${secrets.at} ${secrets.rt} ${secrets.code} ${secrets.csec} ${secrets.owner}`,
+          toolName: 'mock_oauth_diag',
+        });
+
+        const stored = hs.getToolCallDetail(rec.toolCallId).call;
+        const serialized = `${stored.args_sanitized}\n${stored.result_preview}\n${stored.error_text}`;
+        for (const [label, val] of Object.entries(secrets)) {
+          assert(!serialized.includes(val), `Stored history leaked ${label}: ${val}`);
+        }
+        assert(stored.args_sanitized.includes('Safe diagnostic note for project alpha'), 'Non-sensitive text must be preserved');
+        assert(stored.result_preview.includes('ok=true'), 'Non-sensitive result text must be preserved');
+      } finally {
+        hs.close();
+        fs.rmSync(hDir, { recursive: true, force: true });
+      }
+    });
   } finally {
     if (server) await server.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

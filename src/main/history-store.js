@@ -3,12 +3,15 @@ const path = require('path');
 const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 
-const SENSITIVE_KEY_RE = /(token|authorization|bearer|password|passwd|secret|api[_-]?key|credential|cookie)/i;
-const SECRET_VALUE_RE = /(sdr_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,})/gi;
+const SENSITIVE_KEY_RE = /(token|authorization|bearer|password|passwd|secret|api[_-]?key|credential|cookie|owner[_-]?code|oauthownercode)/i;
+const SECRET_VALUE_RE = /\b(?:sdro_at_|sdro_rt_|sdro_code_|sdr_csec_|sdr_owner_|sdr_)[A-Za-z0-9_-]{8,}\b|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}/gi;
+const SECRET_KV_RE = /("?(?:oauthOwnerCode|owner_code|authToken|access_token|refresh_token|client_secret)"?\s*[:=]\s*"?)[^"\s,&}]{4,}/gi;
 
 function redactString(str, maxLen = 1500) {
   if (str === null || str === undefined) return '';
-  let s = String(str).replace(SECRET_VALUE_RE, '[REDACTED]');
+  let s = String(str)
+    .replace(SECRET_VALUE_RE, (m) => (/^Bearer\s+/i.test(m) ? 'Bearer [REDACTED]' : '[REDACTED]'))
+    .replace(SECRET_KV_RE, '$1[REDACTED]');
   if (s.length > maxLen) {
     s = s.slice(0, maxLen) + ` ... [truncated ${s.length - maxLen} chars]`;
   }
