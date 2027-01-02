@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased] — v1.6.0 Release Candidate
 
-*Target branch: `release/v1.6.0` (not yet merged to `main`, tagged, or publicly released).*
+*Publication target: `main`. Version `1.6.0` remains unreleased until all required release gates pass and the exact verified commit is tagged.*
 
 ### Added
 - **Four-Stage Consumer Onboarding (`Install → Connect → Verify → Ready`):**
@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Bounded Validation Timeout & Retry (`VALIDATION_TIMEOUT` — cumulative internal v1.5 work):**
   - Non-destructive retry of MCP validation without reinstalling or re-authenticating the tunnel.
 - **Release Governance & Automated Test Suites:**
-  - Added `test/verify-v1.6.0.js` (`V16-01`..`V16-19`), `test/verify-layer1-security.js` (15 checks), `test/verify-v1.5.0.js` (8 checks), `npm run test:all` (68 total tests), `docs/engineering/GIT_RELEASE_POLICY.md`, `SDR_v1.6.0_Release_Checklist.md`, `SDR_v1.6.0_Stabilization_Report.md`, and `SDR_v1.6.0_Stabilization_Test_Report.md`.
+  - Added `test/verify-v1.6.0.js` (`V16-01`..`V16-19`), `test/verify-layer1-security.js` (15 checks), `test/verify-v1.5.0.js` (8 checks), `npm run test:all` (95 total tests across 7 suites), `docs/engineering/GIT_RELEASE_POLICY.md`, `SDR_v1.6.0_Release_Checklist.md`, `SDR_v1.6.0_Stabilization_Report.md`, and `SDR_v1.6.0_Stabilization_Test_Report.md`.
 
 ### Changed
 - **Two-Option Persistent Tunnel Architecture:** Exclusively supports **Tailscale Funnel (Primary Recommended)** and **Cloudflare Named Tunnel (Fallback)**. Existing `cloudflare_quick` configs migrate non-destructively to `null` with `migratedFromQuickTunnel: true` while preserving tokens, OAuth owner codes, Allowed Roots, permissions, and SQLite history.
@@ -47,9 +47,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **P1-03 — Fail-Closed Updater Checksum (`src/main/update-manager.js`, `src/main/main.js`):** Blocked downloads and installer launches lacking valid matching 64-hex SHA-256 verification (`V16-18`).
 - **P1-04 — OAuth Route-Specific Body Caps (`src/main/mcp-server.js`):** Enforced **16 KB** on `/oauth/authorize` and `/oauth/token` and **8 KB** on `/oauth/revoke` (`HTTP 413 payload_too_large`), keeping 64 KB on `/oauth/register` (`V16-19`).
 - **D1 — Duplicate `before-quit` Handling (`src/main/main.js`):** Called `event.preventDefault()` on every intercepted quit event until `shutdownCompleted === true`, preventing premature termination during async cleanup while exiting exactly once (`test/verify-d1-d3-shutdown.js`).
-- **D2 — Independent Shutdown Cleanup (`src/main/main.js`):** Isolated `lifecycleManager.stop()`, `tunnelManager.stop()`, `mcpServer.stop()`, `historyStore.finishCurrentRun()`, and `historyStore.close()` with bounded 5 s per-step timeouts and redacted error logging; marks run `INTERRUPTED` (never `'Closed cleanly'`) if any step fails (`test/verify-d1-d3-shutdown.js`).
+- **D2 — Independent Shutdown Cleanup (`src/main/main.js`):** Isolated `lifecycleManager.stop()`, `tunnelManager.stop()`, `mcpServer.stop()`, `historyStore.finishCurrentRun()`, and `historyStore.close()` with bounded per-stage timeouts under the 10,000 ms total shutdown budget and redacted error logging; marks run `INTERRUPTED` (never `'Closed cleanly'`) if any step fails (`test/verify-d1-d3-shutdown.js`).
 - **D3 — MCP Keep-Alive Connection Draining (`src/main/mcp-server.js`):** `stop({ timeoutMs = 3000 })` closes idle keep-alive sockets immediately (`closeIdleConnections()`), drains active requests up to `timeoutMs`, force-closes remaining sockets (`closeAllConnections()`), and guarantees single Promise settlement with a 250 ms fallback timer (`test/verify-d1-d3-shutdown.js`).
 
+- **E-01 - Electron Runtime Upgrade:** Upgraded Electron from `35.7.5` to `45.8.3` and migrated main-process clipboard calls to async APIs; packaged runtime verified on Electron `45.8.3` / Node `24.24.0`.
+- **TUN-01 - Tailscale Funnel Stop Verification:** Serialized lifecycle operations, checked CLI exit status, independently verified Funnel status, and failed closed when stop state was inconclusive.
+- **TUN-02 - Cloudflare Child Process Exit Verification:** Tracked the exact managed child process, confirmed graceful/forced exit, and retained active state when termination could not be confirmed.
+- **TUN-03 - Bounded Shutdown:** Added bounded cancellation/timeout handling and guarded against late cleanup completion mutating final shutdown state.
 ### Security
 *(Cumulative internal v1.5 Layer 1 remediation shipped inside v1.6.0-RC)*
 - Origin validation returning HTTP `403` pre-routing (DNS rebinding guard).
@@ -63,11 +67,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Cloudflare Quick Tunnel (`*.trycloudflare.com`):** Removed from onboarding, Dashboard/Tunnel Management UI, `tunnel:start`, `setup:complete`, prerequisite snapshots, and user-facing documentation.
 
 ### Known Limitations (v1.6.0-RC)
-- Independent security audit remains pending (not yet security-certified).
-- Live Windows install/uninstall/UAC/GUI walkthrough, live Tailscale Funnel, live Cloudflare Named Tunnel, live GitHub Release update (`> 1.6.0`), and live ChatGPT/Gemini/Claude OAuth 2.1 handshakes require human verification.
-- Installer builds remain unsigned (`signExecutable: false`).
+- The in-scope five-finding remediation audit is complete (see `SDR_v1.6.0_Independent_Audit_Remediation_Report.md`). A separate independent full-codebase security audit / certification remains **NOT TESTED**.
+- Live Windows NSIS wizard/install/uninstall/UAC/GUI walkthrough, live Tailscale Funnel, live Cloudflare Named Tunnel, live GitHub Release update (`> 1.6.0`), and live ChatGPT/Gemini/Claude OAuth 2.1 handshakes remain **NOT TESTED** or **BLOCKED**; see the independent remediation report for exact classifications.
+- Installer builds remain unsigned (`signExecutable: false`). The current remediated installer is `125,157,849` bytes with SHA-256 `8C44F7DB290C46AA8E1616548B43EFD2F7C2F095956D1E2FDB9150A1C4574885`.
 - `config.json` stores `authToken` and `oauthOwnerCode` in plaintext (atomic writes protect integrity, not encryption at rest).
-- **D4 (Unresolved):** GitHub Private Vulnerability Reporting is currently disabled on the repository (`enabled: false`); awaiting maintainer action before public release.
+- **D4 - Private Vulnerability Reporting:** GitHub Private Vulnerability Reporting is **enabled** (`enabled: true`), and `SECURITY.md` directs researchers to the private advisory workflow.
 - **D5 (DEFERRED TO v1.7.0):** Unified `Connect Account` tunnel onboarding UX and automatic browser callback/return (current v1.6.0-RC uses separate Tailscale 3-step and Cloudflare 4-step flows with `powershell.exe -NoExit` CLI auth).
 - **D6 (DEFERRED TO v1.7.0):** Per-platform OAuth handshake attribution (`aiClientHandshake` currently checks `activeAccessTokens > 0`).
 

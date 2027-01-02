@@ -93,8 +93,8 @@ Note explicitly when a release incorporates cumulative internal work (e.g., v1.5
 
 Before a release PR may be approved or merged:
 1. **Syntax check:** `node --check` passes for 100% of `.js` files under `src/` and `test/`.
-2. **Full regression suite:** `npm run test:all` exits `0` with `0` failed and `0` skipped (`verify-v1.6.0`, `verify-layer1-security`, `verify-v1.5.0`, `verify-v1.4.0`, `verify-v1.3.0`).
-3. **Dependency discipline:** Verify `package.json` / `package-lock.json` diff for unintended dependencies and run `npm audit --omit=prod` during release prep.
+2. **Full regression suite:** `npm run test:all` exits `0` with `0` failed and `0` skipped across seven suites: `verify-v1.6.0`, `verify-layer1-security`, `verify-v1.5.0`, `verify-v1.4.0`, `verify-v1.3.0`, `verify-d1-d3-shutdown`, and `verify-audit-remediation`. The current v1.6.0 remediation baseline is **95/95**; refresh counts from actual output when tests change.
+3. **Dependency discipline:** Verify `package.json` / `package-lock.json` diff for unintended dependencies and run `npm audit` plus `npm audit --omit=prod` during release prep. Record runtime vs build-time findings separately; do not describe build-time advisories as runtime vulnerabilities.
 4. **Local Windows x64 NSIS build:** `npx electron-builder --win nsis --x64 --config.directories.output=dist-v<version>` exits `0` and produces `Super-Desktop-Remote-Setup-<version>.exe`.
 5. **SHA-256 generation:** Record exact byte size and SHA-256 via `Get-FileHash <installer> -Algorithm SHA256`.
 6. **Human & live verification:** Verify install/uninstall, UAC prompt, 4-stage onboarding, live Tailscale Funnel, live Cloudflare Named Tunnel, and live AI client OAuth 2.1 handshakes.

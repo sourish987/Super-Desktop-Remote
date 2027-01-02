@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
-> **Release Status:** `v1.6.0` is currently a **local release candidate** on `release/v1.6.0` (not yet publicly released or independently security-audited). The latest published public installer on GitHub Releases is [`v1.4.1`](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.4.1).
+> **Release Status:** `v1.6.0` is currently a **local release candidate** on `release/v1.6.0` (not yet publicly released). The in-scope five-finding remediation audit is complete; a separate full-codebase security audit and live external-provider verification remain pending. The latest published public installer on GitHub Releases is [`v1.4.1`](https://github.com/sourish987/Super-Desktop-Remote/releases/tag/v1.4.1).
 
 ---
 
@@ -67,7 +67,7 @@ AI Client (ChatGPT / Google Gemini / Claude / Cursor / VS Code)
 │  └── Cloudflare Named Tunnel (Fallback · Custom Domain)  │
 └──────────────────────────┬───────────────────────────────┘
                            ▼  Loopback (127.0.0.1:8787)
-Super-Desktop-Remote v1.6.0-RC (Electron 35 · Windows 10/11 x64)
+Super-Desktop-Remote v1.6.0-RC (Electron 45.8.3 · Windows 10/11 x64)
   ├── Main / Preload / Renderer (contextIsolation, 59 trusted IPC channels)
   ├── Verification Engine (compatibility probes & 5-stage readiness matrix)
   ├── Lifecycle Manager (single-instance lock, bounded exponential backoff, graceful stop)
@@ -208,12 +208,12 @@ Every tool execution is logged locally to `%APPDATA%\super-desktop-remote\data\h
 
 ## Known Limitations & Unverified Items
 
-- **Independent security audit pending:** Automated regression tests pass, but an independent security audit of the full codebase has **not** yet been performed.
+- **Security audit scope:** The five-finding remediation audit (E-01, TUN-01, TUN-02, TUN-03, D4) is complete; see [SDR_v1.6.0_Independent_Audit_Remediation_Report.md](SDR_v1.6.0_Independent_Audit_Remediation_Report.md). A separate independent full-codebase security audit / certification remains **NOT TESTED**.
 - **Live external verification pending:** Actual Windows install/uninstall/UAC cycle, 4-stage GUI walkthrough, live Tailscale Funnel, live Cloudflare Named Tunnel, live GitHub Release update download (`> 1.6.0`), and live ChatGPT/Gemini/Claude OAuth 2.1 handshakes require manual verification.
 - **Unsigned installer:** `signExecutable: false` triggers Windows SmartScreen warnings.
 - **Plaintext local config credentials:** `config.json` stores `authToken` and `oauthOwnerCode` in plaintext (atomic writes protect integrity, not confidentiality; DPAPI/OS keychain encryption is not yet implemented). `oauth-store.json` stores SHA-256 hashes only.
 - **Hosted tunnel control planes:** Both Tailscale Funnel and Cloudflare Named Tunnel rely on third-party hosted free control planes for public TLS without port-forwarding or a VPS.
-- **Electron 35 advisories:** `electron@35.7.5` / `electron-builder@26.18.0` carry upstream advisories documented in [SDR_v1.5.0_Layer1_Remediation_Report.md](SDR_v1.5.0_Layer1_Remediation_Report.md); upgrade requires a dedicated compatibility pass.
+- **Dependency advisories:** Packaged Electron runtime is `45.8.3`; the remediation report records **0 remaining Electron/runtime advisories**. `npm audit` still reports build-time-only advisories in `tar` (HIGH) and the `electron-builder` dependency tree (MODERATE); see [SDR_v1.6.0_Independent_Audit_Remediation_Report.md](SDR_v1.6.0_Independent_Audit_Remediation_Report.md).
 
 ---
 
@@ -224,9 +224,9 @@ git clone https://github.com/sourish987/Super-Desktop-Remote.git
 cd Super-Desktop-Remote
 npm install
 npm run start           # Launch Electron desktop app locally
-npm test                # v1.6.0 consumer & stabilization suite (19 tests)
+npm test                # v1.6.0 consumer suite (19 tests)
 npm run test:security   # Layer 1 security regression suite (15 tests)
-npm run test:all        # All 5 suites (68 tests)
+npm run test:all        # All 7 suites (95 tests)
 ```
 
 **Build Windows x64 NSIS Installer:**
